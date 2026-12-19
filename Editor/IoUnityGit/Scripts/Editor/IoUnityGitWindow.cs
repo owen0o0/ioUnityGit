@@ -662,6 +662,20 @@ namespace IoUnityGit.Editor
             {
                 HashSet<string> processedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
+                // 收集所有改动文件的祖先目录，用于判断「已删除且名称带点」的文件夹
+                HashSet<string> dirPrefixes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var key in files.Keys)
+                {
+                    string p = key.Replace('\\', '/');
+                    int idx = p.LastIndexOf('/');
+                    while (idx > 0)
+                    {
+                        p = p.Substring(0, idx);
+                        if (!dirPrefixes.Add(p)) break; // 已收集过该目录及其祖先
+                        idx = p.LastIndexOf('/');
+                    }
+                }
+
                 foreach (var file in files)
                 {
                     string relativePath = file.Key; // e.g., "Assets/New Folder 1/New Folder/New Folder/One.cs"
@@ -681,8 +695,8 @@ namespace IoUnityGit.Editor
                         string baseProjectRelativePath = baseFullPath.Replace(projectPath, "")
                             .TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
 
-                        // Check if the base path is a directory
-                        bool isDirectory = !Path.HasExtension(baseFullPath);
+                        // 判断 .meta 对应的是文件夹还是文件（文件夹名可能带点，如 xxx.fbm、xxx.bundle）
+                        bool isDirectory = IsDirectoryMeta(baseFullPath, baseRelativePath, dirPrefixes);
 
                         if (isDirectory)
                         {
@@ -1089,6 +1103,22 @@ namespace IoUnityGit.Editor
             }
         }
 
+        /// <summary>判断某个 .meta 文件对应的资源是否为文件夹。</summary>
+        /// <param name="baseFullPath">去掉 .meta 后的绝对路径</param>
+        /// <param name="baseRelativePath">去掉 .meta 后相对仓库根目录的路径</param>
+        /// <param name="dirPrefixes">所有改动文件的祖先目录集合（用于资源已被删除时判断）；可为 null</param>
+        /// <returns>true 表示对应文件夹</returns>
+        private static bool IsDirectoryMeta(string baseFullPath, string baseRelativePath, HashSet<string> dirPrefixes)
+        {
+            // 以磁盘实际情况为准：不能只看扩展名，文件夹名可能带点（如 Niao.fbm、AVProVideo.bundle）
+            if (Directory.Exists(baseFullPath)) return true;
+            if (File.Exists(baseFullPath)) return false;
+
+            // 资源已被删除，无法探测磁盘：看是否有其他改动位于该路径之下，否则退回扩展名判断
+            if (dirPrefixes != null && dirPrefixes.Contains(baseRelativePath.Replace('\\', '/'))) return true;
+            return !Path.HasExtension(baseFullPath);
+        }
+
         private (int totalMetaFiles, int totalNonMetaFiles) CalculateTotalChanges()
         {
             processedFiles.Clear();
@@ -1162,8 +1192,8 @@ namespace IoUnityGit.Editor
                     // It's a .meta file
                     string baseFilePath = fullPath.Substring(0, fullPath.Length - 5); // remove ".meta"
 
-                    // If no extension => it's a folder .meta => skip
-                    if (!Path.HasExtension(baseFilePath))
+                    // 文件夹的 .meta 不计入文件数
+                    if (IsDirectoryMeta(baseFilePath, filePath.Substring(0, filePath.Length - 5), null))
                         continue;
 
                     // It's a file's .meta => count it if we haven't processed the base file
