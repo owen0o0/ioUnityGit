@@ -107,7 +107,13 @@ namespace IoUnityGit.Wrapper
             }
 
             // 顺带在后台 fetch，发现远程新提交后再静默刷新一次
-            GitBackend.FetchIfStaleAsync(StatusIfChanged);
+            GitBackend.FetchIfStaleAsync(() =>
+            {
+                StatusIfChanged();
+
+                // 即使文件状态没变化（状态刷新会静默返回），界面也需要据此更新「远程有新提交」的提示
+                GitEvents.RaiseCommandOutputReceived("Fetch Command Completed");
+            });
         }
 
         #endregion
@@ -290,7 +296,8 @@ namespace IoUnityGit.Wrapper
             callback?.Invoke();
 
             // 失败时界面不会自己刷新，这里补一次；成功时由界面的流程触发刷新（或此处兜底，指纹不变则静默）
-            if (failed || command == Command.Sync || command == Command.Commit || command == Command.Push)
+            if (failed || command == Command.Sync || command == Command.Commit || command == Command.Push ||
+                command == Command.Pull)
             {
                 StatusIfChanged();
             }

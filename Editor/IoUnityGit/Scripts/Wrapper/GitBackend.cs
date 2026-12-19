@@ -60,23 +60,49 @@ namespace IoUnityGit.Wrapper
             return result.Success;
         }
 
-        /// <summary>统计本地尚未推送到远程的提交数，用于界面决定是否显示「推送」按钮。</summary>
-        /// <returns>-1 表示没有配置远程；0 表示没有待推送的提交（或还没有任何提交）；大于 0 为待推送的提交数</returns>
-        public static int GetUnpushedCount()
+        /// <summary>
+        /// 统计本地与远程之间的提交差异，用于界面决定是否显示「推送」「拉取」按钮和提示。
+        /// 「落后」的数量对比的是上次 fetch 的结果，本方法不联网。
+        /// </summary>
+        /// <param name="ahead">本地领先（待推送）的提交数；-1 表示没有配置远程</param>
+        /// <param name="behind">本地落后（远程有新提交、待拉取）的提交数；没有上游分支时为 0</param>
+        public static void GetSyncCounts(out int ahead, out int behind)
         {
-            if (!HasRemote()) return -1;
+            ahead = -1;
+            behind = 0;
+            if (!HasRemote()) return;
+
+            ahead = 0;
 
             // 还没有任何提交（未出生分支）时 HEAD 不存在
-            if (!GitRunner.Run(Root, new[] { "rev-parse", "--verify", "-q", "HEAD" }, null, 15000).Success) return 0;
+            if (!GitRunner.Run(Root, new[] { "rev-parse", "--verify", "-q", "HEAD" }, null, 15000).Success) return;
 
-            // 有上游分支：统计领先上游的提交；没有上游：整个分支都还没推送过
-            string[] args = HasUpstream()
-                ? new[] { "rev-list", "--count", "@{u}..HEAD" }
-                : new[] { "rev-list", "--count", "HEAD" };
-            GitResult result = GitRunner.Run(Root, args, null, 15000);
+            if (HasUpstream())
+            {
+                ahead = CountCommits("@{u}..HEAD");
+                behind = CountCommits("HEAD..@{u}");
+            }
+            else
+            {
+                // 没有上游：整个分支都还没推送过
+                ahead = CountCommits("HEAD");
+            }
+        }
+
+        /// <summary>统计一个提交范围内的提交数。</summary>
+        /// <param name="range">git 提交范围，如 <c>HEAD..@{u}</c></param>
+        /// <returns>提交数；git 失败时返回 0</returns>
+        private static int CountCommits(string range)
+        {
+            GitResult result = GitRunner.Run(Root, new[] { "rev-list", "--count", range }, null, 15000);
             return result.Success && int.TryParse(result.StdOut.Trim(), out int count) ? count : 0;
         }
 
+        /// <summary>让下一次状态刷新立即去远程 fetch（忽略 5 分钟的最小间隔），用于用户手动点击刷新。</summary>
+        public static void InvalidateFetchTimer()
+        {
+            lastFetchUtc = DateTime.MinValue;
+        }
         /// <summary>取推送用的远程名：优先 origin，否则取第一个远程。</summary>
         private static string GetPushRemote()
         {

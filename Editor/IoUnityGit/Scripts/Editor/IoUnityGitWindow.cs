@@ -67,12 +67,19 @@ namespace IoUnityGit.Editor
         private Button commitButton;
         private Button revertButton;
         private Button pushButton;
+        private Button pullButton;
         private Label syncHintLabel;
 
         // 待推送的提交数：-1 没有远程，0 没有待推送，大于 0 为待推送数量。
         // 放在窗口实例上，界面重建后可以立即显示上一次的结果，不会闪烁
         private int unpushedCount;
+
+        // 远程有、本地还没拉取的提交数（对比上次 fetch 的结果）
+        private int behindCount;
+
+        // 统计正在进行中；期间又来了新的刷新请求时，等本次结束后再统计一次，避免显示过期的数字
         private bool syncStateRefreshing;
+        private bool syncStateRefreshPending;
         private Button allButton;
         private Button noneButton;
         private Button refreshButton;
@@ -1279,6 +1286,13 @@ namespace IoUnityGit.Editor
                     return;
                 }
 
+                // 后台 fetch 完成：只更新「远程有新提交」的提示，不动处理中的文字与转圈动画
+                if (output.Contains("Fetch Command Completed", StringComparison.OrdinalIgnoreCase))
+                {
+                    RefreshSyncState();
+                    return;
+                }
+
                 StartSpinnerAnimation();
                 if (output.Contains("Pushing git changes", StringComparison.OrdinalIgnoreCase))
                 {
@@ -1334,6 +1348,16 @@ namespace IoUnityGit.Editor
                     commandIncomplete = false;
                     processingTextLabel.style.color = EditorColors.GREEN;
                     processingTextLabel.text = "推送完成";
+                    SettingStateToNormal();
+                    StopSpinnerAnimation();
+                    RefreshSyncState();
+                    EditorCoroutineUtility.StartCoroutineOwnerless(DelayedExecution(textScreenTime));
+                }
+                else if (output.Contains("Pull Command Completed", StringComparison.OrdinalIgnoreCase))
+                {
+                    commandIncomplete = false;
+                    processingTextLabel.style.color = EditorColors.GREEN;
+                    processingTextLabel.text = "拉取完成";
                     SettingStateToNormal();
                     StopSpinnerAnimation();
                     RefreshSyncState();
@@ -1505,6 +1529,8 @@ namespace IoUnityGit.Editor
             pushButton = root.Q<Button>("PushButton");
             syncHintLabel = root.Q<Label>("SyncHint");
             pushButton.clickable.clicked += OnPushClicked;
+            pullButton = root.Q<Button>("PullButton");
+            pullButton.clickable.clicked += OnPullClicked;
             ApplySyncState();
             RefreshSyncState();
             spinnerImg = root.Q<Button>("Spinner");
@@ -1681,38 +1707,74 @@ namespace IoUnityGit.Editor
             CLIWrapper.Push();
         }
 
-        /// <summary>在后台统计待推送的提交数，完成后回到主线程刷新按钮与提示。</summary>
+        /// <summary>点击「拉取」：拉取远程的新提交并合并到本地。</summary>
+        private void OnPullClicked()
+        {
+            if (!PluginInitializer.IsConnected)
+            {
+                RefreshView();
+                return;
+            }
+
+            if (inProcess) return;
+
+            inProcess = true;
+            treeView.SetEnabled(false);
+            commandIncomplete = true;
+            GitEvents.inProgress = true;
+            ChangingUIInProgress(false);
+            processingTextLabel.text = "正在拉取…";
+            StartSpinnerAnimation();
+            CLIWrapper.Pull();
+        }
+
+        /// <summary>在后台统计待推送 / 待拉取的提交数，完成后回到主线程刷新按钮与提示。</summary>
         private void RefreshSyncState()
         {
-            if (syncStateRefreshing) return;
+            if (syncStateRefreshing)
+            {
+                // 正在统计的结果可能已经过期（例如刚推送完），标记一下，结束后再来一次
+                syncStateRefreshPending = true;
+                return;
+            }
+
             syncStateRefreshing = true;
 
             System.Threading.Tasks.Task.Run(() =>
             {
-                int count;
+                int ahead;
+                int behind;
                 try
                 {
-                    count = GitBackend.GetUnpushedCount();
+                    GitBackend.GetSyncCounts(out ahead, out behind);
                 }
                 catch (Exception)
                 {
-                    count = 0;
+                    ahead = 0;
+                    behind = 0;
                 }
 
                 // 后台线程不能碰 Unity API，交回主线程更新界面
                 EditorApplication.delayCall += () =>
                 {
                     syncStateRefreshing = false;
-                    unpushedCount = count;
+                    unpushedCount = ahead;
+                    behindCount = behind;
                     ApplySyncState();
+
+                    if (syncStateRefreshPending)
+                    {
+                        syncStateRefreshPending = false;
+                        RefreshSyncState();
+                    }
                 };
             });
         }
 
-        /// <summary>根据是否有远程、有多少待推送提交，更新提交按钮文案、推送按钮与提示行。</summary>
+        /// <summary>根据是否有远程、待推送与待拉取的提交数，更新提交按钮文案、推送 / 拉取按钮与提示行。</summary>
         private void ApplySyncState()
         {
-            if (commitButton == null || pushButton == null || syncHintLabel == null) return;
+            if (commitButton == null || pushButton == null || pullButton == null || syncHintLabel == null) return;
 
             bool noRemote = unpushedCount < 0;
             commitButton.text = noRemote ? "提交（仅本地）" : "提交并同步";
@@ -1723,15 +1785,34 @@ namespace IoUnityGit.Editor
             pushButton.text = unpushedCount > 0 ? $"推送 ({unpushedCount})" : "推送";
             pushButton.style.display = unpushedCount > 0 && !hasConflict ? DisplayStyle.Flex : DisplayStyle.None;
 
-            string hint = noRemote
-                ? "尚未设置远程地址，提交只会保存在本地。可点「设置」填写远程地址。"
-                : unpushedCount > 0
-                    ? $"有 {unpushedCount} 个提交还没推送到远程，点「推送」上传。"
-                    : string.Empty;
+            pullButton.text = behindCount > 0 ? $"拉取 ({behindCount})" : "拉取";
+            pullButton.style.display = behindCount > 0 && !hasConflict ? DisplayStyle.Flex : DisplayStyle.None;
+
+            string hint;
+            if (noRemote)
+            {
+                hint = "尚未设置远程地址，提交只会保存在本地。可点「设置」填写远程地址。";
+            }
+            else if (behindCount > 0 && unpushedCount > 0)
+            {
+                hint = $"远程有 {behindCount} 个新提交，本地有 {unpushedCount} 个提交待推送。建议先「拉取」，再「推送」。";
+            }
+            else if (behindCount > 0)
+            {
+                hint = $"远程有 {behindCount} 个新提交，点「拉取」更新到本地。";
+            }
+            else if (unpushedCount > 0)
+            {
+                hint = $"有 {unpushedCount} 个提交还没推送到远程，点「推送」上传。";
+            }
+            else
+            {
+                hint = string.Empty;
+            }
+
             syncHintLabel.text = hint;
             syncHintLabel.style.display = hint.Length > 0 ? DisplayStyle.Flex : DisplayStyle.None;
         }
-
         private void RefreshOpenedViews()
         {
             // Move to main thread
@@ -1808,6 +1889,9 @@ namespace IoUnityGit.Editor
         {
             loadingImg.style.display = DisplayStyle.Flex;
             refreshImg.style.display = DisplayStyle.None;
+
+            // 手动刷新时也去远程看一眼有没有新提交，不受 5 分钟间隔限制
+            GitBackend.InvalidateFetchTimer();
             CLIWrapper.Status();
             ChangingUIInProgress(false);
             ChangingIndRefreshButton(false);
@@ -1871,6 +1955,7 @@ namespace IoUnityGit.Editor
             commitButton.SetEnabled(flag);
             revertButton.SetEnabled(flag);
             pushButton?.SetEnabled(flag);
+            pullButton?.SetEnabled(flag);
             // 「请暂时不要编辑文件」：操作开始时显示，结束时一定要隐藏。
             // 注意 SettingStateToNormal 会先把 inProcess 置为 false 再调用本方法，
             // 所以「恢复」方向（flag=true）不能再依赖 inProcess，否则提示会一直留在界面上。
@@ -1947,6 +2032,7 @@ namespace IoUnityGit.Editor
                 commitButton.style.display = DisplayStyle.None;
                 revertButton.style.display = DisplayStyle.None;
                 pushButton.style.display = DisplayStyle.None;
+                pullButton.style.display = DisplayStyle.None;
                 noticeLable.style.display = DisplayStyle.None;
                 conflictLable.style.display = DisplayStyle.Flex;
                 spinnerImg.style.display = DisplayStyle.None;
