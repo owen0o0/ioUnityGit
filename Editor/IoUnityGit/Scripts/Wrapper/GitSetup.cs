@@ -32,6 +32,25 @@ namespace IoUnityGit.Wrapper
         }
     }
 
+    /// <summary>git 配置项当前生效值的来源。</summary>
+    public enum ConfigSource
+    {
+        /// <summary>没有设置，提交时 git 会报错</summary>
+        NotSet,
+
+        /// <summary>本仓库自定义（仓库级配置）</summary>
+        Local,
+
+        /// <summary>自动获取：用户目录下的全局 git 配置</summary>
+        Global,
+
+        /// <summary>自动获取：随 git 安装的系统级配置</summary>
+        System,
+
+        /// <summary>自动获取：来自环境变量或命令行等其它位置</summary>
+        Other
+    }
+
     /// <summary>
     /// 仓库初始化与配置：git init、用户信息、远程地址、访问凭据、连接测试。
     /// 所有方法都只调用系统 git，不使用 Unity API，可以放在后台线程执行。
@@ -366,6 +385,30 @@ namespace IoUnityGit.Wrapper
         {
             GitResult result = GitRunner.Run(RepoDir, new[] { "config", "--get", key }, null, 15000);
             return result.Success ? result.StdOut.Trim() : string.Empty;
+        }
+
+        /// <summary>读取 git 配置项当前生效的值来自哪一层。</summary>
+        /// <param name="key">配置名，如 user.name</param>
+        /// <returns>来源：未设置 / 本仓库自定义 / 全局 / 系统 / 其它</returns>
+        public static ConfigSource GetConfigSource(string key)
+        {
+            // 仓库级配置存在，说明是用户在本仓库里自定义过的
+            GitResult local = GitRunner.Run(RepoDir, new[] { "config", "--local", "--get", key }, null, 15000);
+            if (local.Success) return ConfigSource.Local;
+
+            // --show-origin 输出形如「file:C:/Users/xxx/.gitconfig<TAB>值」，2.8 以上的 git 都支持
+            GitResult origin = GitRunner.Run(RepoDir, new[] { "config", "--show-origin", "--get", key }, null, 15000);
+            if (!origin.Success) return ConfigSource.NotSet;
+
+            string line = origin.StdOut.Trim();
+            int tab = line.IndexOf('\t');
+            string where = (tab >= 0 ? line.Substring(0, tab) : line).Replace('\\', '/');
+            if (!where.StartsWith("file:", StringComparison.OrdinalIgnoreCase)) return ConfigSource.Other;
+
+            string path = where.Substring(5).Trim('"');
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile).Replace('\\', '/');
+            bool inHome = home.Length > 0 && path.StartsWith(home, StringComparison.OrdinalIgnoreCase);
+            return inHome ? ConfigSource.Global : ConfigSource.System;
         }
 
         /// <summary>写入仓库级 git 配置；值为空时删除该配置项。</summary>

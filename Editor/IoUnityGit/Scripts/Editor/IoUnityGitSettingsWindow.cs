@@ -31,6 +31,8 @@ namespace IoUnityGit.Editor
         // 用户信息
         private string userName = string.Empty;
         private string userEmail = string.Empty;
+        private ConfigSource userNameSource;
+        private ConfigSource userEmailSource;
 
         // 远程与凭据
         private string remoteUrl = string.Empty;
@@ -60,7 +62,7 @@ namespace IoUnityGit.Editor
         public static void ShowWindow()
         {
             var window = GetWindow<IoUnityGitSettingsWindow>(true, "ioUnityGit 设置");
-            window.minSize = new Vector2(420, 640);
+            window.minSize = new Vector2(480, 720);
             window.Show();
         }
 
@@ -79,12 +81,35 @@ namespace IoUnityGit.Editor
             if (!isRepository) return;
 
             currentBranch = GitSetup.GetCurrentBranch();
-            userName = GitSetup.GetConfig("user.name");
-            userEmail = GitSetup.GetConfig("user.email");
+            ReloadUser();
             remoteUrl = GitSetup.GetOriginUrl();
             credUser = GitSetup.GuessCredentialUser(remoteUrl);
             gitignoreText = gitignoreOriginal = GitSetup.ReadGitignore();
             CheckSavedCredential();
+        }
+
+        /// <summary>重新读取提交者信息及其来源（自动获取 / 自定义）。</summary>
+        private void ReloadUser()
+        {
+            userName = GitSetup.GetConfig("user.name");
+            userEmail = GitSetup.GetConfig("user.email");
+            userNameSource = GitSetup.GetConfigSource("user.name");
+            userEmailSource = GitSetup.GetConfigSource("user.email");
+        }
+
+        /// <summary>把配置来源转成界面上的说明文字。</summary>
+        /// <param name="source">配置来源</param>
+        /// <returns>说明文字</returns>
+        private static string DescribeSource(ConfigSource source)
+        {
+            switch (source)
+            {
+                case ConfigSource.Local: return "自定义（仅当前仓库）";
+                case ConfigSource.Global: return "自动获取（全局 Git 配置）";
+                case ConfigSource.System: return "自动获取（系统 Git 配置）";
+                case ConfigSource.Other: return "自动获取（环境变量等）";
+                default: return "未设置，提交会失败，请填写";
+            }
         }
 
         /// <summary>在后台查询凭据助手里是否已保存该主机的凭据，结果显示在「访问凭据」区域。</summary>
@@ -263,17 +288,78 @@ namespace IoUnityGit.Editor
             userName = EditorGUILayout.TextField("用户名", userName);
             userEmail = EditorGUILayout.TextField("邮箱", userEmail);
 
-            if (GUILayout.Button("保存提交者信息"))
+            // 来源缩进到与输入框对齐；两项来源相同时合并成一行，减少视觉噪音
+            if (userNameSource == userEmailSource)
             {
-                string name = userName;
-                string email = userEmail;
-                RunAsync("正在保存…", () =>
-                {
-                    string error = GitSetup.SetLocalConfig("user.name", name) ??
-                                   GitSetup.SetLocalConfig("user.email", email);
-                    return error == null ? SetupResult.Ok("已保存提交者信息（仅对当前仓库生效）。") : SetupResult.Fail(error);
-                });
+                DrawSourceLabel("来源：", userNameSource);
             }
+            else
+            {
+                DrawSourceLabel("用户名：", userNameSource);
+                DrawSourceLabel("邮箱：", userEmailSource);
+            }
+
+            var hintStyle = new GUIStyle(EditorStyles.miniLabel) { wordWrap = true };
+            hintStyle.normal.textColor = new Color(0.6f, 0.6f, 0.6f);
+            EditorGUILayout.LabelField("默认自动读取 Git 全局配置；修改并保存即为本仓库自定义，清空后保存可恢复自动获取。", hintStyle);
+            EditorGUILayout.Space(2);
+
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                if (GUILayout.Button("保存提交者信息"))
+                {
+                    string name = userName;
+                    string email = userEmail;
+                    RunAsync("正在保存…", () =>
+                    {
+                        string error = SaveUserKey("user.name", name) ?? SaveUserKey("user.email", email);
+                        return error == null ? SetupResult.Ok("已保存提交者信息。") : SetupResult.Fail(error);
+                    }, _ => ReloadUser());
+                }
+
+                bool hasCustom = userNameSource == ConfigSource.Local || userEmailSource == ConfigSource.Local;
+                using (new EditorGUI.DisabledScope(!hasCustom))
+                {
+                    if (GUILayout.Button("恢复自动获取"))
+                    {
+                        RunAsync("正在恢复…", () =>
+                        {
+                            string error = GitSetup.SetLocalConfig("user.name", string.Empty) ??
+                                           GitSetup.SetLocalConfig("user.email", string.Empty);
+                            return error == null ? SetupResult.Ok("已恢复为自动获取。") : SetupResult.Fail(error);
+                        }, _ => ReloadUser());
+                    }
+                }
+            }
+        }
+
+        /// <summary>在输入框下方显示该配置项的来源，左侧缩进到与输入框对齐。</summary>
+        /// <param name="prefix">前缀，如「来源：」</param>
+        /// <param name="source">配置来源</param>
+        private static void DrawSourceLabel(string prefix, ConfigSource source)
+        {
+            // 自定义用橙色提醒，未设置用红色，自动获取保持灰色
+            var style = new GUIStyle(EditorStyles.miniLabel);
+            style.normal.textColor = source == ConfigSource.Local ? new Color(0.95f, 0.65f, 0.2f)
+                : source == ConfigSource.NotSet ? new Color(0.9f, 0.35f, 0.3f)
+                : new Color(0.6f, 0.6f, 0.6f);
+
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                GUILayout.Space(EditorGUIUtility.labelWidth + 4);
+                EditorGUILayout.LabelField(prefix + DescribeSource(source), style);
+            }
+        }
+
+        /// <summary>保存一项提交者配置；值与自动获取的结果相同时不写入，避免无意间变成「自定义」。</summary>
+        /// <param name="key">配置名，user.name 或 user.email</param>
+        /// <param name="value">输入框中的值</param>
+        /// <returns>失败原因；成功返回 null</returns>
+        private static string SaveUserKey(string key, string value)
+        {
+            string trimmed = (value ?? string.Empty).Trim();
+            if (GitSetup.GetConfigSource(key) != ConfigSource.Local && trimmed == GitSetup.GetConfig(key)) return null;
+            return GitSetup.SetLocalConfig(key, trimmed);
         }
 
         /// <summary>远程仓库地址 origin，以及连接测试。</summary>
