@@ -1,0 +1,46 @@
+# ioUnityGit
+
+Unity 编辑器内的轻量 Git 面板。**直接调用系统 `git`，不依赖任何外部程序**，
+可在编辑器里查看改动、提交、同步与还原。支持 Unity 2021.3 及以上。
+
+## 功能
+- 带复选框的改动文件树（自动合并 `.meta` 文件），文件夹可折叠 / 展开
+- 提交信息与 GitHub 一致：**摘要（必填）** + **描述（可选）**
+- 同步：提交选中文件 → `pull --rebase --autostash` → `push`（没有远程时只做本地提交）
+- 还原：未跟踪文件删除、新增文件移出版本库、已跟踪文件恢复为 HEAD 版本
+- Project 窗口中的状态图标（新增 / 修改 / 过期 / 冲突）
+- 窗口回到前台、资源变化后自动（防抖）刷新状态
+
+## 安装
+在 Unity 中打开 **Window ▸ Package Manager**，点击左上角 **+ ▸ Add package from git URL...**，填入：
+
+```text
+https://github.com/owen0o0/ioUnityGit.git
+```
+
+也可以直接在 `Packages/manifest.json` 的 `dependencies` 中添加：
+
+```json
+"cn.iowen.iounitygit": "https://github.com/owen0o0/ioUnityGit.git"
+```
+
+（需要本机已安装 git；可在地址末尾加 `#1.0.0` 锁定版本标签。）
+
+## 使用
+1. 安装 Git，并确保 `git` 在系统 PATH 中。
+2. Unity 项目（或其上级目录）已是 Git 仓库，且配置了 `user.name` / `user.email`。
+3. 菜单 **Window ▸ ioUnityGit** 打开面板，点击「连接 Git 仓库」。
+4. 勾选文件，填写摘要（可选填描述），点击同步按钮。
+
+## 限制
+- 不支持文件锁。
+- 同步遇到冲突时会自动 `rebase --abort` 并在 Console 报错，请用命令行或其它 Git 工具处理。
+- 「过期」图标依据上次 `git fetch` 的结果，插件每 5 分钟在后台自动 fetch 一次。
+- 认证由 git 自身负责（凭据管理器 / SSH 密钥）；后台操作不会弹出终端输入框。
+
+## 调试
+在 `Editor/IoUnityGit/Scripts/Logger/GitLogger.cs` 中把 `EnableLogging` 设为 `true` 可输出详细日志。
+git 命令失败的原因始终会输出到 Console（`[Git] ...`）。
+
+## 许可
+MIT，见 [LICENSE.md](LICENSE.md)。本项目的界面部分源自 Anchorpoint Software GmbH 的 MIT 许可插件，按协议保留其版权声明。
