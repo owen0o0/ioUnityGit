@@ -1870,9 +1870,17 @@ namespace IoUnityGit.Editor
             commitButton.SetEnabled(flag);
             revertButton.SetEnabled(flag);
             pushButton?.SetEnabled(flag);
-            if (inProcess)
+            // 「请暂时不要编辑文件」：操作开始时显示，结束时一定要隐藏。
+            // 注意 SettingStateToNormal 会先把 inProcess 置为 false 再调用本方法，
+            // 所以「恢复」方向（flag=true）不能再依赖 inProcess，否则提示会一直留在界面上。
+            // 而「禁用」方向只有真正在提交/还原/推送时才显示，单纯的刷新不显示。
+            if (flag)
             {
-                editWarningLabel.style.opacity = flag ? 0 : 1;
+                editWarningLabel.style.opacity = 0;
+            }
+            else if (inProcess)
+            {
+                editWarningLabel.style.opacity = 1;
             }
 
             treeView.style.opacity = flag ? 1 : 0.3f;
