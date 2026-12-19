@@ -1575,7 +1575,8 @@ namespace IoUnityGit.Editor
             conflictLable.style.display = DisplayStyle.None;
 
             editWarningLabel = root.Q<Label>("EditWarningLabel");
-            editWarningLabel.style.opacity = 0;
+            // 用 display 切换而不是透明度：隐藏时不占高度，提示紧贴提交表单上方
+            editWarningLabel.style.display = DisplayStyle.None;
 
             // 摘要变化时更新提交按钮状态（描述可以为空，不参与判断）
             commitSummaryField.RegisterValueChangedCallback(evt =>
@@ -1876,11 +1877,11 @@ namespace IoUnityGit.Editor
             // 而「禁用」方向只有真正在提交/还原/推送时才显示，单纯的刷新不显示。
             if (flag)
             {
-                editWarningLabel.style.opacity = 0;
+                editWarningLabel.style.display = DisplayStyle.None;
             }
             else if (inProcess)
             {
-                editWarningLabel.style.opacity = 1;
+                editWarningLabel.style.display = DisplayStyle.Flex;
             }
 
             treeView.style.opacity = flag ? 1 : 0.3f;
