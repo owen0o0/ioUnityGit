@@ -97,7 +97,7 @@ namespace IoUnityGit.Editor
         private const string helpUrl = "https://git-scm.com/doc";
 
         private const string noProjectErrorDescription =
-            "未检测到可用的 Git 仓库。\n\n请确认已安装 Git，并在 Unity 项目（或其上级目录）执行过 git init，然后点击「重试」。";
+            "未检测到可用的 Git 仓库。\n\n请确认已安装 Git，然后点击「初始化仓库」创建仓库并设置远程地址；\n如果已手动 git init，点击「重试」即可。";
 
         private const string validatingDescription =
             "未检测到 Git。\n\n请先安装 Git 并确保其在系统 PATH 中。";
@@ -1361,6 +1361,11 @@ namespace IoUnityGit.Editor
 
             tryAgainButton.clickable.clicked += PluginInitializer.TryAgainConnection;
             openFolderButton.clickable.clicked += GitChecker.OpenRepositoryFolder;
+
+            // 初始化仓库：打开设置窗口完成 git init、远程地址与认证配置
+            var initRepoButton = root.Q<Button>("InitRepo");
+            initRepoButton.clickable.clicked -= IoUnityGitSettingsWindow.ShowWindow;
+            initRepoButton.clickable.clicked += IoUnityGitSettingsWindow.ShowWindow;
             helpTryAgainWindowButton.clickable.clicked += Help;
         }
 
@@ -1409,6 +1414,10 @@ namespace IoUnityGit.Editor
 
             loadingImg = root.Q<VisualElement>("LoadingImg");
             refreshImg = root.Q<VisualElement>("RefreshImg");
+
+            var settingsButton = root.Q<Button>("Settings");
+            settingsButton.clickable.clicked -= IoUnityGitSettingsWindow.ShowWindow;
+            settingsButton.clickable.clicked += IoUnityGitSettingsWindow.ShowWindow;
 
             disconnectButton = root.Q<Button>("Disconnect");
             helpConnectedWinButton = root.Q<Button>("ConnectedHelp");

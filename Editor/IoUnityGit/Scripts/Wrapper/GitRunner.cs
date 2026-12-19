@@ -134,9 +134,10 @@ namespace IoUnityGit.Wrapper
         /// <param name="args">git 参数列表，每个元素是一个独立参数，内部负责转义</param>
         /// <param name="stdin">需要写入标准输入的文本（UTF-8，无 BOM），不需要时传 null</param>
         /// <param name="timeoutMs">超时毫秒数，超时会强制结束进程</param>
+        /// <param name="extraEnv">额外的环境变量（如 GCM_INTERACTIVE），不需要时传 null</param>
         /// <returns>执行结果</returns>
         public static GitResult Run(string workingDirectory, IEnumerable<string> args, string stdin = null,
-            int timeoutMs = 120000)
+            int timeoutMs = 120000, IDictionary<string, string> extraEnv = null)
         {
             string git = GitPath;
             if (git == null)
@@ -144,11 +145,11 @@ namespace IoUnityGit.Wrapper
                 return new GitResult { ExitCode = -1, StdErr = "未找到 Git，请先安装 Git 并加入 PATH。" };
             }
 
-            return RunInternal(git, workingDirectory, args, stdin, timeoutMs);
+            return RunInternal(git, workingDirectory, args, stdin, timeoutMs, extraEnv);
         }
 
         private static GitResult RunInternal(string git, string workingDirectory, IEnumerable<string> args,
-            string stdin, int timeoutMs)
+            string stdin, int timeoutMs, IDictionary<string, string> extraEnv = null)
         {
             var result = new GitResult();
 
@@ -177,6 +178,11 @@ namespace IoUnityGit.Wrapper
 
                 // 固定使用英文消息，代码里会按 "did not match any files" 这类固定文案判断错误类型
                 startInfo.EnvironmentVariables["LC_ALL"] = "C";
+
+                if (extraEnv != null)
+                {
+                    foreach (var pair in extraEnv) startInfo.EnvironmentVariables[pair.Key] = pair.Value;
+                }
 
                 using (var process = new Process { StartInfo = startInfo })
                 {

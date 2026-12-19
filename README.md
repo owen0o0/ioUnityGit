@@ -8,6 +8,7 @@ Unity 编辑器内的轻量 Git 面板。**直接调用系统 `git`，不依赖�
 - 提交信息与 GitHub 一致：**摘要（必填）** + **描述（可选）**
 - 同步：提交选中文件 → `pull --rebase --autostash` → `push`（没有远程时只做本地提交）
 - 还原：未跟踪文件删除、新增文件移出版本库、已跟踪文件恢复为 HEAD 版本
+- 仓库设置窗口（**Window ▸ ioUnityGit 设置**）：一键 `git init`（可生成 Unity 版 `.gitignore`）、设置提交者信息、远程地址、保存 HTTPS 访问令牌、测试连接
 - Project 窗口中的状态图标（新增 / 修改 / 过期 / 冲突）
 - 窗口回到前台、资源变化后自动（防抖）刷新状态
 
@@ -28,9 +29,8 @@ https://github.com/owen0o0/ioUnityGit.git
 
 ## 使用
 1. 安装 Git，并确保 `git` 在系统 PATH 中。
-2. Unity 项目（或其上级目录）已是 Git 仓库，且配置了 `user.name` / `user.email`。
-3. 菜单 **Window ▸ ioUnityGit** 打开面板，点击「连接 Git 仓库」。
-4. 勾选文件，填写摘要（可选填描述），点击同步按钮。
+2. 菜单 **Window ▸ ioUnityGit** 打开面板。项目还不是 Git 仓库时，点击「初始化仓库」，在设置窗口里完成初始化、远程地址与认证（HTTPS 令牌或 SSH 密钥）；已有仓库则直接点击「连接 Git 仓库」。
+3. 勾选文件，填写摘要（可选填描述），点击「同步更改」。
 
 ## 限制
 - 不支持文件锁。

@@ -1,0 +1,378 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading.Tasks;
+using IoUnityGit.Constants;
+using IoUnityGit.Wrapper;
+using UnityEditor;
+using UnityEngine;
+
+namespace IoUnityGit.Editor
+{
+    /// <summary>
+    /// 仓库设置窗口：初始化仓库、用户信息、远程地址、访问凭据与连接测试。
+    /// 使用 IMGUI 实现；耗时的 git 操作放在后台线程，结果在主线程回写界面。
+    /// </summary>
+    public class IoUnityGitSettingsWindow : EditorWindow
+    {
+        // 环境状态
+        private bool gitInstalled;
+        private bool isRepository;
+        private string repoRoot = string.Empty;
+        private string currentBranch = string.Empty;
+
+        // 初始化选项
+        private string initBranch = "main";
+        private bool createGitignore = true;
+
+        // 用户信息
+        private string userName = string.Empty;
+        private string userEmail = string.Empty;
+
+        // 远程与凭据
+        private string remoteUrl = string.Empty;
+        private string credUser = string.Empty;
+        private string credToken = string.Empty;
+
+        // 后台任务与结果提示
+        private Task<SetupResult> runningTask;
+        private Action<SetupResult> onTaskDone;
+        private string busyText = string.Empty;
+        private SetupResult lastResult;
+
+        // .gitignore 编辑
+        private string gitignoreText = string.Empty;
+        private string gitignoreOriginal = string.Empty;
+        private bool gitignoreFoldout;
+        private Vector2 gitignoreScroll;
+
+        // 已保存凭据的检测结果（令牌本身不会读出来）
+        private Task<(bool found, string user)> credTask;
+        private string credStatus = string.Empty;
+
+        private Vector2 scroll;
+
+        /// <summary>打开设置窗口。</summary>
+        [MenuItem("Window/ioUnityGit Settings")]
+        public static void ShowWindow()
+        {
+            var window = GetWindow<IoUnityGitSettingsWindow>(true, "ioUnityGit 设置");
+            window.minSize = new Vector2(420, 640);
+            window.Show();
+        }
+
+        private void OnEnable()
+        {
+            Reload();
+        }
+
+        /// <summary>重新读取环境与各项配置（主线程调用，命令都很快）。</summary>
+        private void Reload()
+        {
+            gitInstalled = GitChecker.IsGitInstalled();
+            isRepository = gitInstalled && GitSetup.IsRepository();
+            repoRoot = CLIConstants.WorkingDirectory;
+
+            if (!isRepository) return;
+
+            currentBranch = GitSetup.GetCurrentBranch();
+            userName = GitSetup.GetConfig("user.name");
+            userEmail = GitSetup.GetConfig("user.email");
+            remoteUrl = GitSetup.GetOriginUrl();
+            credUser = GitSetup.GuessCredentialUser(remoteUrl);
+            gitignoreText = gitignoreOriginal = GitSetup.ReadGitignore();
+            CheckSavedCredential();
+        }
+
+        /// <summary>在后台查询凭据助手里是否已保存该主机的凭据，结果显示在「访问凭据」区域。</summary>
+        private void CheckSavedCredential()
+        {
+            string url = remoteUrl;
+            credStatus = "正在检测已保存的凭据…";
+            credTask = Task.Run(() =>
+            {
+                bool found = GitSetup.TryGetSavedCredential(url, out string user);
+                return (found, user);
+            });
+        }
+
+        /// <summary>把一个耗时的设置操作放到后台线程执行。</summary>
+        /// <param name="text">执行期间显示的说明</param>
+        /// <param name="job">后台执行的操作</param>
+        /// <param name="done">完成后在主线程调用，可为 null</param>
+        private void RunAsync(string text, Func<SetupResult> job, Action<SetupResult> done = null)
+        {
+            busyText = text;
+            lastResult = null;
+            onTaskDone = done;
+            runningTask = Task.Run(job);
+        }
+
+        /// <summary>
+        /// 每秒约 10 次：检查后台任务是否完成并刷新界面。
+        /// 状态变化放在 OnGUI 之外处理，避免同一帧内 Layout 与 Repaint 的控件数量不一致。
+        /// </summary>
+        private void OnInspectorUpdate()
+        {
+            if (credTask != null && credTask.IsCompleted)
+            {
+                if (credTask.IsFaulted)
+                {
+                    credStatus = "无法检测已保存的凭据。";
+                }
+                else if (credTask.Result.found)
+                {
+                    credStatus = $"已保存凭据（用户名：{credTask.Result.user}）。出于安全，令牌不会显示。";
+                    if (!string.IsNullOrEmpty(credTask.Result.user)) credUser = credTask.Result.user;
+                }
+                else
+                {
+                    if (string.IsNullOrWhiteSpace(remoteUrl))
+                        credStatus = "尚未设置远程地址。";
+                    else if (Uri.TryCreate(remoteUrl, UriKind.Absolute, out Uri uri) && uri.Scheme.StartsWith("http"))
+                        credStatus = "未检测到已保存的凭据。";
+                    else
+                        credStatus = "当前不是 http(s) 地址，无需保存令牌。";
+                }
+
+                credTask = null;
+                Repaint();
+            }
+
+            if (runningTask == null) return;
+
+            if (runningTask.IsCompleted)
+            {
+                SetupResult result = runningTask.IsFaulted
+                    ? SetupResult.Fail(runningTask.Exception?.GetBaseException().Message ?? "未知错误")
+                    : runningTask.Result;
+                Action<SetupResult> callback = onTaskDone;
+                runningTask = null;
+                onTaskDone = null;
+                lastResult = result;
+                callback?.Invoke(result);
+            }
+
+            Repaint();
+        }
+
+        private void OnGUI()
+        {
+            scroll = EditorGUILayout.BeginScrollView(scroll);
+            EditorGUILayout.Space(6);
+
+            DrawStatus();
+
+            using (new EditorGUI.DisabledScope(runningTask != null))
+            {
+                if (gitInstalled && !isRepository) DrawInit();
+                if (gitInstalled && isRepository)
+                {
+                    DrawUser();
+                    DrawRemote();
+                    DrawCredential();
+                    DrawGitignore();
+                }
+            }
+
+            EditorGUILayout.Space(8);
+            DrawResult();
+            EditorGUILayout.EndScrollView();
+        }
+
+        /// <summary>顶部状态：git 版本、仓库位置、当前分支。</summary>
+        private void DrawStatus()
+        {
+            EditorGUILayout.LabelField("状态", EditorStyles.boldLabel);
+            if (!gitInstalled)
+            {
+                EditorGUILayout.HelpBox("未检测到 Git，请先安装 Git 并确保其在系统 PATH 中，然后重新打开本窗口。",
+                    MessageType.Error);
+                if (GUILayout.Button("重新检测")) Reload();
+                return;
+            }
+
+            EditorGUILayout.LabelField("Git", GitRunner.GitVersion ?? string.Empty);
+            EditorGUILayout.LabelField("仓库", isRepository ? repoRoot : "尚未初始化");
+            if (isRepository && !string.IsNullOrEmpty(currentBranch))
+            {
+                EditorGUILayout.LabelField("当前分支", currentBranch);
+            }
+        }
+
+        /// <summary>未初始化时显示：初始化仓库。</summary>
+        private void DrawInit()
+        {
+            EditorGUILayout.Space(10);
+            EditorGUILayout.LabelField("初始化仓库", EditorStyles.boldLabel);
+            EditorGUILayout.HelpBox($"将在 Unity 项目目录创建 Git 仓库：\n{CLIConstants.ProjectDirectory}",
+                MessageType.Info);
+            initBranch = EditorGUILayout.TextField("初始分支名", initBranch);
+            createGitignore = EditorGUILayout.ToggleLeft("生成 Unity 版 .gitignore（已存在则不覆盖）", createGitignore);
+
+            if (GUILayout.Button("初始化仓库", GUILayout.Height(28)))
+            {
+                string branch = initBranch;
+                bool ignore = createGitignore;
+                RunAsync("正在初始化仓库…", () => GitSetup.InitRepository(branch, ignore), result =>
+                {
+                    Reload();
+                    if (result.Success)
+                    {
+                        // 通知主窗口重新检测，立刻进入改动列表
+                        PluginInitializer.TryAgainConnection();
+                    }
+                });
+            }
+        }
+
+        /// <summary>提交者信息 user.name / user.email（仓库级）。</summary>
+        private void DrawUser()
+        {
+            EditorGUILayout.Space(10);
+            EditorGUILayout.LabelField("提交者信息", EditorStyles.boldLabel);
+            userName = EditorGUILayout.TextField("用户名", userName);
+            userEmail = EditorGUILayout.TextField("邮箱", userEmail);
+
+            if (GUILayout.Button("保存提交者信息"))
+            {
+                string name = userName;
+                string email = userEmail;
+                RunAsync("正在保存…", () =>
+                {
+                    string error = GitSetup.SetLocalConfig("user.name", name) ??
+                                   GitSetup.SetLocalConfig("user.email", email);
+                    return error == null ? SetupResult.Ok("已保存提交者信息（仅对当前仓库生效）。") : SetupResult.Fail(error);
+                });
+            }
+        }
+
+        /// <summary>远程仓库地址 origin，以及连接测试。</summary>
+        private void DrawRemote()
+        {
+            EditorGUILayout.Space(10);
+            EditorGUILayout.LabelField("远程仓库", EditorStyles.boldLabel);
+            remoteUrl = EditorGUILayout.TextField("地址（origin）", remoteUrl);
+            EditorGUILayout.LabelField(
+                "示例：https://github.com/用户名/仓库.git  或  git@github.com:用户名/仓库.git",
+                EditorStyles.miniLabel);
+
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                if (GUILayout.Button("保存地址"))
+                {
+                    string url = remoteUrl;
+                    RunAsync("正在保存…", () => GitSetup.SetOriginUrl(url), _ =>
+                    {
+                        CLIWrapper.Status();
+                        CheckSavedCredential();
+                    });
+                }
+
+                if (GUILayout.Button("测试连接"))
+                {
+                    string url = remoteUrl;
+                    RunAsync("正在连接远程仓库…", () => GitSetup.TestConnection(url));
+                }
+            }
+        }
+
+        /// <summary>HTTPS 访问凭据：保存到系统凭据管理器。</summary>
+        private void DrawCredential()
+        {
+            EditorGUILayout.Space(10);
+            EditorGUILayout.LabelField("访问凭据（HTTPS）", EditorStyles.boldLabel);
+            EditorGUILayout.HelpBox(
+                "GitHub / Gitee 等已不支持账号密码，请填写访问令牌（Personal Access Token）。\n" +
+                "令牌保存在系统凭据管理器中，不会写入项目文件。使用 SSH 地址时无需填写，请配置 SSH 密钥。",
+                MessageType.None);
+            if (!string.IsNullOrEmpty(credStatus)) EditorGUILayout.LabelField(credStatus, EditorStyles.miniLabel);
+            credUser = EditorGUILayout.TextField("用户名", credUser);
+            credToken = EditorGUILayout.PasswordField("令牌（新）", credToken);
+
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                if (GUILayout.Button("保存凭据"))
+                {
+                    string url = remoteUrl;
+                    string user = credUser;
+                    string token = credToken;
+                    RunAsync("正在保存凭据…", () => GitSetup.SaveCredential(url, user, token), result =>
+                    {
+                        // 保存成功后不再在界面上保留令牌明文
+                        if (result.Success) credToken = string.Empty;
+                        CheckSavedCredential();
+                    });
+                }
+
+                if (GUILayout.Button("清除已保存的凭据"))
+                {
+                    string url = remoteUrl;
+                    string user = credUser;
+                    RunAsync("正在清除凭据…", () => GitSetup.ClearCredential(url, user), _ => CheckSavedCredential());
+                }
+            }
+        }
+
+        /// <summary>.gitignore 编辑器：可直接修改并保存，也可以插入 Unity 模板。</summary>
+        private void DrawGitignore()
+        {
+            EditorGUILayout.Space(10);
+            gitignoreFoldout = EditorGUILayout.Foldout(gitignoreFoldout,
+                File.Exists(GitSetup.GitignorePath) ? "忽略文件（.gitignore）" : "忽略文件（.gitignore，尚未创建）", true,
+                EditorStyles.foldoutHeader);
+            if (!gitignoreFoldout) return;
+
+            gitignoreScroll = EditorGUILayout.BeginScrollView(gitignoreScroll, GUILayout.Height(180));
+            gitignoreText = EditorGUILayout.TextArea(gitignoreText, GUILayout.ExpandHeight(true));
+            EditorGUILayout.EndScrollView();
+
+            bool dirty = gitignoreText != gitignoreOriginal;
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                using (new EditorGUI.DisabledScope(!dirty))
+                {
+                    if (GUILayout.Button("保存"))
+                    {
+                        string text = gitignoreText;
+                        RunAsync("正在保存…", () => GitSetup.WriteGitignore(text), result =>
+                        {
+                            if (!result.Success) return;
+                            gitignoreOriginal = text.Replace("\r\n", "\n");
+                            CLIWrapper.Status();
+                        });
+                    }
+
+                    if (GUILayout.Button("放弃修改")) gitignoreText = gitignoreOriginal;
+                }
+
+                if (GUILayout.Button("追加 Unity 模板"))
+                {
+                    // 只追加还没有的行，避免重复；已有内容保持不动
+                    var existing = new HashSet<string>(gitignoreText.Replace("\r\n", "\n").Split('\n'));
+                    var missing = GitSetup.UnityGitignoreTemplate.Split('\n')
+                        .Where(line => line.Length == 0 || !existing.Contains(line)).ToList();
+                    string addition = string.Join("\n", missing).Trim('\n');
+                    if (addition.Length > 0)
+                    {
+                        gitignoreText = (gitignoreText.TrimEnd('\n') + "\n\n" + addition + "\n").TrimStart('\n');
+                    }
+                }
+            }
+        }
+        /// <summary>底部：执行中提示或上一次操作的结果。</summary>
+        private void DrawResult()
+        {
+            if (runningTask != null)
+            {
+                EditorGUILayout.HelpBox(busyText, MessageType.Info);
+            }
+            else if (lastResult != null)
+            {
+                EditorGUILayout.HelpBox(lastResult.Message,
+                    lastResult.Success ? MessageType.Info : MessageType.Error);
+            }
+        }
+    }
+}
