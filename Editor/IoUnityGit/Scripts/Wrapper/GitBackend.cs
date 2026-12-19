@@ -60,6 +60,23 @@ namespace IoUnityGit.Wrapper
             return result.Success;
         }
 
+        /// <summary>统计本地尚未推送到远程的提交数，用于界面决定是否显示「推送」按钮。</summary>
+        /// <returns>-1 表示没有配置远程；0 表示没有待推送的提交（或还没有任何提交）；大于 0 为待推送的提交数</returns>
+        public static int GetUnpushedCount()
+        {
+            if (!HasRemote()) return -1;
+
+            // 还没有任何提交（未出生分支）时 HEAD 不存在
+            if (!GitRunner.Run(Root, new[] { "rev-parse", "--verify", "-q", "HEAD" }, null, 15000).Success) return 0;
+
+            // 有上游分支：统计领先上游的提交；没有上游：整个分支都还没推送过
+            string[] args = HasUpstream()
+                ? new[] { "rev-list", "--count", "@{u}..HEAD" }
+                : new[] { "rev-list", "--count", "HEAD" };
+            GitResult result = GitRunner.Run(Root, args, null, 15000);
+            return result.Success && int.TryParse(result.StdOut.Trim(), out int count) ? count : 0;
+        }
+
         /// <summary>取推送用的远程名：优先 origin，否则取第一个远程。</summary>
         private static string GetPushRemote()
         {

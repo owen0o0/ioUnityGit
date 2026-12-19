@@ -1,6 +1,6 @@
 {
   "name": "cn.iowen.iounitygit",
-  "version": "1.1.4",
+  "version": "1.1.5",
   "displayName": "ioUnityGit",
   "description": "Unity 编辑器内的轻量 Git 面板：直接调用系统 git，查看改动、勾选提交（摘要 + 描述）、同步（拉取 + 推送）与还原，无需任何外部程序。",
   "unity": "2021.3",

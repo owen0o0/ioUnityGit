@@ -306,7 +306,7 @@ namespace IoUnityGit.Editor
 
             using (new EditorGUILayout.HorizontalScope())
             {
-                if (GUILayout.Button("保存提交者信息"))
+                if (GUILayout.Button("保存"))
                 {
                     string name = userName;
                     string email = userEmail;
@@ -420,7 +420,7 @@ namespace IoUnityGit.Editor
                     });
                 }
 
-                if (GUILayout.Button("清除已保存的凭据"))
+                if (GUILayout.Button("清除凭据"))
                 {
                     string url = remoteUrl;
                     string user = credUser;
@@ -458,7 +458,7 @@ namespace IoUnityGit.Editor
                         });
                     }
 
-                    if (GUILayout.Button("放弃修改")) gitignoreText = gitignoreOriginal;
+                    if (GUILayout.Button("撤销修改")) gitignoreText = gitignoreOriginal;
                 }
 
                 if (GUILayout.Button("追加 Unity 模板"))

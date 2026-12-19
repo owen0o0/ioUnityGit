@@ -66,6 +66,13 @@ namespace IoUnityGit.Editor
         private Button connectedOpenFolderButton;
         private Button commitButton;
         private Button revertButton;
+        private Button pushButton;
+        private Label syncHintLabel;
+
+        // 待推送的提交数：-1 没有远程，0 没有待推送，大于 0 为待推送数量。
+        // 放在窗口实例上，界面重建后可以立即显示上一次的结果，不会闪烁
+        private int unpushedCount;
+        private bool syncStateRefreshing;
         private Button allButton;
         private Button noneButton;
         private Button refreshButton;
@@ -97,7 +104,7 @@ namespace IoUnityGit.Editor
         private const string helpUrl = "https://git-scm.com/doc";
 
         private const string noProjectErrorDescription =
-            "未检测到可用的 Git 仓库。\n\n请确认已安装 Git，然后点击「初始化仓库」创建仓库并设置远程地址；\n如果已手动 git init，点击「重试」即可。";
+            "未检测到可用的 Git 仓库。\n\n请确认已安装 Git，然后点击「初始化仓库」创建仓库并设置远程地址；\n如果已手动 git init，点击「重新检测」即可。";
 
         private const string validatingDescription =
             "未检测到 Git。\n\n请先安装 Git 并确保其在系统 PATH 中。";
@@ -1304,6 +1311,9 @@ namespace IoUnityGit.Editor
 
                     GitLogger.Log("Status Command Complete Called");
 
+                    // 状态刷新后顺带更新「待推送」数量：设置里新增远程地址、外部工具提交后都会走到这里
+                    RefreshSyncState();
+
                     //CheckConflictedFiles();                    
                     RefreshView();
                     EditorCoroutineUtility.StartCoroutineOwnerless(DelayedExecution(textScreenTime));
@@ -1319,8 +1329,19 @@ namespace IoUnityGit.Editor
                     EditorCoroutineUtility.StartCoroutineOwnerless(DelayedStatus(textScreenTime - 2f));
                     EditorCoroutineUtility.StartCoroutineOwnerless(DelayedExecution(textScreenTime));
                 }
+                else if (output.Contains("Push Command Completed", StringComparison.OrdinalIgnoreCase))
+                {
+                    commandIncomplete = false;
+                    processingTextLabel.style.color = EditorColors.GREEN;
+                    processingTextLabel.text = "推送完成";
+                    SettingStateToNormal();
+                    StopSpinnerAnimation();
+                    RefreshSyncState();
+                    EditorCoroutineUtility.StartCoroutineOwnerless(DelayedExecution(textScreenTime));
+                }
                 else if (output.Contains("Sync Command Completed", StringComparison.OrdinalIgnoreCase))
                 {
+                    RefreshSyncState();
                     commandIncomplete = false;
                     processingTextLabel.style.color = EditorColors.GREEN;
                     processingTextLabel.text = "同步完成";
@@ -1379,7 +1400,7 @@ namespace IoUnityGit.Editor
             connectToGit = root.Q<Button>("ConnectToGit");
             helpConeectWindButton = root.Q<Button>("HelpConnectWindow");
 
-            connectToGit.text = "连接 Git 仓库";
+            connectToGit.text = "连接仓库";
             descriptionConnectWin.text =
                 "连接项目的 Git 仓库，即可在 Unity 内查看文件状态、提交并同步改动。";
 
@@ -1481,6 +1502,11 @@ namespace IoUnityGit.Editor
             commitButton.SetEnabled(false); // Disable the commit button initially
             revertButton = root.Q<Button>("Revert");
             revertButton.SetEnabled(false);
+            pushButton = root.Q<Button>("PushButton");
+            syncHintLabel = root.Q<Label>("SyncHint");
+            pushButton.clickable.clicked += OnPushClicked;
+            ApplySyncState();
+            RefreshSyncState();
             spinnerImg = root.Q<Button>("Spinner");
             spinnerImg.style.display = DisplayStyle.None;
             processingTextLabel = root.Q<Label>("ProcessingTextLabel");
@@ -1633,6 +1659,78 @@ namespace IoUnityGit.Editor
             CreateTreeUnity(treeView);
         }
 
+        /// <summary>点击「推送」：把本地尚未推送的提交推送到远程。</summary>
+        private void OnPushClicked()
+        {
+            if (!PluginInitializer.IsConnected)
+            {
+                RefreshView();
+                return;
+            }
+
+            if (inProcess) return;
+
+            inProcess = true;
+            treeView.SetEnabled(false);
+            commandIncomplete = true;
+            GitEvents.inProgress = true;
+            ChangingUIInProgress(false);
+            processingTextLabel.text = "正在推送…";
+            StartSpinnerAnimation();
+            CLIWrapper.Push();
+        }
+
+        /// <summary>在后台统计待推送的提交数，完成后回到主线程刷新按钮与提示。</summary>
+        private void RefreshSyncState()
+        {
+            if (syncStateRefreshing) return;
+            syncStateRefreshing = true;
+
+            System.Threading.Tasks.Task.Run(() =>
+            {
+                int count;
+                try
+                {
+                    count = GitBackend.GetUnpushedCount();
+                }
+                catch (Exception)
+                {
+                    count = 0;
+                }
+
+                // 后台线程不能碰 Unity API，交回主线程更新界面
+                EditorApplication.delayCall += () =>
+                {
+                    syncStateRefreshing = false;
+                    unpushedCount = count;
+                    ApplySyncState();
+                };
+            });
+        }
+
+        /// <summary>根据是否有远程、有多少待推送提交，更新提交按钮文案、推送按钮与提示行。</summary>
+        private void ApplySyncState()
+        {
+            if (commitButton == null || pushButton == null || syncHintLabel == null) return;
+
+            bool noRemote = unpushedCount < 0;
+            commitButton.text = noRemote ? "提交（仅本地）" : "提交并同步";
+            commitButton.tooltip = noRemote
+                ? "尚未设置远程地址，只提交选中的文件到本地仓库，不会推送。"
+                : "提交选中的文件，拉取远程更新后推送到远程仓库。";
+
+            pushButton.text = unpushedCount > 0 ? $"推送 ({unpushedCount})" : "推送";
+            pushButton.style.display = unpushedCount > 0 && !hasConflict ? DisplayStyle.Flex : DisplayStyle.None;
+
+            string hint = noRemote
+                ? "尚未设置远程地址，提交只会保存在本地。可点「设置」填写远程地址。"
+                : unpushedCount > 0
+                    ? $"有 {unpushedCount} 个提交还没推送到远程，点「推送」上传。"
+                    : string.Empty;
+            syncHintLabel.text = hint;
+            syncHintLabel.style.display = hint.Length > 0 ? DisplayStyle.Flex : DisplayStyle.None;
+        }
+
         private void RefreshOpenedViews()
         {
             // Move to main thread
@@ -1771,6 +1869,7 @@ namespace IoUnityGit.Editor
             SetCommitFieldsEnabled(flag);
             commitButton.SetEnabled(flag);
             revertButton.SetEnabled(flag);
+            pushButton?.SetEnabled(flag);
             if (inProcess)
             {
                 editWarningLabel.style.opacity = flag ? 0 : 1;
@@ -1838,6 +1937,7 @@ namespace IoUnityGit.Editor
                 connectedOpenFolderButton.style.display = DisplayStyle.Flex;
                 commitButton.style.display = DisplayStyle.None;
                 revertButton.style.display = DisplayStyle.None;
+                pushButton.style.display = DisplayStyle.None;
                 noticeLable.style.display = DisplayStyle.None;
                 conflictLable.style.display = DisplayStyle.Flex;
                 spinnerImg.style.display = DisplayStyle.None;
