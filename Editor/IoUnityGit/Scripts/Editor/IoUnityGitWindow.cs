@@ -832,8 +832,9 @@ namespace IoUnityGit.Editor
                 SetCommitFieldsEnabled(HasFilesListed());
             }
 
+            // 只刷新可见行即可，Rebuild 会销毁并重建所有行
             treeView = rootVisualElement.Q<ListView>("TreeView");
-            treeView.Rebuild();
+            treeView.RefreshItems();
         }
 
         private void SetAllCheckboxesRecursive(IEnumerable<ProjectData> dataItems, bool isChecked)
@@ -853,11 +854,19 @@ namespace IoUnityGit.Editor
         {
             List<string> selectedFiles = new List<string>();
 
+            CLIStatus status = DataManager.GetStatus();
+            if (status == null) return selectedFiles;
+
+            // 合并后的状态只计算一次（之前每个节点都重新合并一遍，文件一多就是 O(n²)）；
+            // 去重用 HashSet，避免 List.Contains 的线性查找
+            Dictionary<string, string> mergedFiles = CombineStagedAndUnstaged(status.Staged, status.NotStaged);
+            var seen = new HashSet<string>();
+
             // Recursively add files and meta files, even if they are deleted
-            AddSelectedFilesRecursive(projectRoot, selectedFiles);
+            AddSelectedFilesRecursive(projectRoot, selectedFiles, mergedFiles, seen);
 
             // Handle deleted folders and their meta files
-            HandleDeletedFolders(projectRoot, selectedFiles);
+            HandleDeletedFolders(projectRoot, selectedFiles, status.NotStaged, seen);
 
             return selectedFiles;
         }
@@ -870,8 +879,30 @@ namespace IoUnityGit.Editor
             }
             else
             {
-                return GetSelectedFiles().Count > 0;
+                // 输入摘要的每次按键、勾选的每次变化都会调用这里，必须足够快：
+                // 只判断「有没有」，找到第一个选中的改动文件就立即返回
+                CLIStatus status = DataManager.GetStatus();
+                if (status == null || projectRoot == null) return false;
+
+                Dictionary<string, string> mergedFiles = CombineStagedAndUnstaged(status.Staged, status.NotStaged);
+                return AnyNodeSelected(projectRoot, mergedFiles);
             }
+        }
+
+        /// <summary>递归判断是否存在「已勾选且确实有改动」的节点，找到即返回。</summary>
+        /// <param name="node">起始节点</param>
+        /// <param name="mergedFiles">合并后的改动文件表</param>
+        private static bool AnyNodeSelected(ProjectData node, Dictionary<string, string> mergedFiles)
+        {
+            if (node.IsChecked && node.CommitPath != null && mergedFiles.ContainsKey(node.CommitPath)) return true;
+            if (node.Children == null) return false;
+
+            foreach (var child in node.Children)
+            {
+                if (AnyNodeSelected(child, mergedFiles)) return true;
+            }
+
+            return false;
         }
 
         private bool IsCommitMessageFieldFilled()
@@ -930,14 +961,9 @@ namespace IoUnityGit.Editor
             return treeViewItems != null && treeViewItems.Count > 0;
         }
 
-        private bool AddSelectedFilesRecursive(ProjectData node, List<string> selectedFiles)
+        private bool AddSelectedFilesRecursive(ProjectData node, List<string> selectedFiles,
+            Dictionary<string, string> mergedFiles, HashSet<string> seen)
         {
-            CLIStatus status = DataManager.GetStatus();
-            if (status == null) return false;
-
-            // 1. Merge them
-            Dictionary<string, string> mergedFiles = CombineStagedAndUnstaged(status.Staged, status.NotStaged);
-
             bool hasFileSelected = false;
 
             if (node.IsChecked)
@@ -945,7 +971,7 @@ namespace IoUnityGit.Editor
                 if (node.IsDirectory)
                 {
                     // For empty or deleted directories, the CommitPath includes ".meta"
-                    if (mergedFiles.ContainsKey(node.CommitPath) && !selectedFiles.Contains(node.CommitPath))
+                    if (mergedFiles.ContainsKey(node.CommitPath) && seen.Add(node.CommitPath))
                     {
                         selectedFiles.Add(node.CommitPath);
                     }
@@ -958,20 +984,20 @@ namespace IoUnityGit.Editor
                         foreach (var child in node.Children)
                         {
                             child.IsChecked = true; // Mark child as checked
-                            AddSelectedFilesRecursive(child, selectedFiles);
+                            AddSelectedFilesRecursive(child, selectedFiles, mergedFiles, seen);
                         }
                     }
                 }
                 else
                 {
                     // Node is a file
-                    if (mergedFiles.ContainsKey(node.CommitPath) && !selectedFiles.Contains(node.CommitPath))
+                    if (mergedFiles.ContainsKey(node.CommitPath) && seen.Add(node.CommitPath))
                     {
                         selectedFiles.Add(node.CommitPath);
 
                         // Check for .meta file if you want
                         string metaFilePath = node.CommitPath + ".meta";
-                        if (mergedFiles.ContainsKey(metaFilePath) && !selectedFiles.Contains(metaFilePath))
+                        if (mergedFiles.ContainsKey(metaFilePath) && seen.Add(metaFilePath))
                         {
                             selectedFiles.Add(metaFilePath);
                         }
@@ -986,7 +1012,7 @@ namespace IoUnityGit.Editor
             {
                 foreach (var child in node.Children)
                 {
-                    bool childHasFileSelected = AddSelectedFilesRecursive(child, selectedFiles);
+                    bool childHasFileSelected = AddSelectedFilesRecursive(child, selectedFiles, mergedFiles, seen);
                     if (childHasFileSelected)
                     {
                         hasFileSelected = true;
@@ -997,7 +1023,7 @@ namespace IoUnityGit.Editor
             // If any file in this folder is selected, add the folder's .meta file
             if (hasFileSelected && node.IsDirectory && node.CommitPath != node.Parent?.CommitPath)
             {
-                if (mergedFiles.ContainsKey(node.CommitPath) && !selectedFiles.Contains(node.CommitPath))
+                if (mergedFiles.ContainsKey(node.CommitPath) && seen.Add(node.CommitPath))
                 {
                     selectedFiles.Add(node.CommitPath);
                 }
@@ -1028,22 +1054,22 @@ namespace IoUnityGit.Editor
             }
         }
 
-        private void HandleDeletedFolders(ProjectData node, List<string> selectedFiles)
+        private void HandleDeletedFolders(ProjectData node, List<string> selectedFiles,
+            Dictionary<string, string> notStagedFiles, HashSet<string> seen)
         {
-            CLIStatus status = DataManager.GetStatus();
-            var notStagedFiles = status.NotStaged;
+            if (notStagedFiles == null) return;
 
             if (node.IsChecked && node.Status == "D") // Check if the node is checked and deleted
             {
                 // Add the node's commit path if it's in notStagedFiles
-                if (notStagedFiles.ContainsKey(node.CommitPath) && !selectedFiles.Contains(node.CommitPath))
+                if (notStagedFiles.ContainsKey(node.CommitPath) && seen.Add(node.CommitPath))
                 {
                     selectedFiles.Add(node.CommitPath);
                 }
 
                 // Add the corresponding .meta file
                 string metaFilePath = node.CommitPath + ".meta";
-                if (notStagedFiles.ContainsKey(metaFilePath) && !selectedFiles.Contains(metaFilePath))
+                if (notStagedFiles.ContainsKey(metaFilePath) && seen.Add(metaFilePath))
                 {
                     selectedFiles.Add(metaFilePath);
                 }
@@ -1057,7 +1083,7 @@ namespace IoUnityGit.Editor
                         child.IsChecked = true;
 
                         // Recursively call HandleDeletedFolders on the child
-                        HandleDeletedFolders(child, selectedFiles);
+                        HandleDeletedFolders(child, selectedFiles, notStagedFiles, seen);
                     }
                 }
             }
@@ -1490,7 +1516,8 @@ namespace IoUnityGit.Editor
                 string commitMessage = BuildCommitMessage();
                 List<string> filesToCommit = GetSelectedFiles();
 
-                if (IsAnyFileSelected())
+                // 已经拿到完整列表，直接用数量判断，不必再遍历一遍
+                if (!inProcess && filesToCommit.Count > 0)
                 {
                     inProcess = true;
                     treeView.SetEnabled(false);

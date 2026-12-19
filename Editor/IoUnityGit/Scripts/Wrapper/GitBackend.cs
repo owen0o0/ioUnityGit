@@ -354,7 +354,32 @@ namespace IoUnityGit.Wrapper
             return commit.Success ? null : $"提交失败：{commit.ErrorText}";
         }
 
+        /// <summary>
+        /// 暂存一批文件。优先用 <c>--pathspec-from-file</c> 通过标准输入一次性传入全部路径（只启动一个 git 进程，
+        /// 文件成千上万时比分批快得多，也没有命令行长度限制）；失败（路径不存在 / git 版本低于 2.25）时退回分批逐个处理。
+        /// </summary>
+        /// <param name="files">要暂存的文件路径</param>
+        /// <returns>null 表示成功，否则为错误说明</returns>
         private static string StageFiles(string[] files)
+        {
+            if (files.Length > PathBatchSize)
+            {
+                string input = string.Join("\0", files.Select(f => f.Replace('\\', '/'))) + "\0";
+                GitResult fast = GitRunner.Run(Root,
+                    new[] { "--literal-pathspecs", "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul" },
+                    input, 600000);
+                if (fast.Success) return null;
+
+                GitLogger.LogWarning("一次性暂存失败，改为分批暂存：" + fast.ErrorText);
+            }
+
+            return StageFilesInBatches(files);
+        }
+
+        /// <summary>分批暂存文件；某批失败时逐个重试，并跳过已经不存在的路径。</summary>
+        /// <param name="files">要暂存的文件路径</param>
+        /// <returns>null 表示成功，否则为错误说明</returns>
+        private static string StageFilesInBatches(string[] files)
         {
             foreach (string[] batch in Batches(files))
             {
