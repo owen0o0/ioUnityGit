@@ -25,6 +25,8 @@ namespace IoUnityGit.Editor
         // 初始化选项
         private string initBranch = "main";
         private bool createGitignore = true;
+        private bool createGitattributes = true;
+        private bool createEditorconfig;
 
         // 用户信息
         private string userName = string.Empty;
@@ -173,12 +175,34 @@ namespace IoUnityGit.Editor
                     DrawRemote();
                     DrawCredential();
                     DrawGitignore();
+                    DrawRepoFiles();
                 }
             }
 
             EditorGUILayout.Space(8);
             DrawResult();
             EditorGUILayout.EndScrollView();
+            DrawFooter();
+        }
+
+        /// <summary>窗口右下角：版本号与版权信息，点击打开项目主页。</summary>
+        private static void DrawFooter()
+        {
+            var style = new GUIStyle(EditorStyles.miniLabel)
+            {
+                alignment = TextAnchor.MiddleRight,
+                fontSize = 10,
+                normal = { textColor = new Color(0.55f, 0.55f, 0.55f, 1f) }
+            };
+            Rect rect = GUILayoutUtility.GetRect(new GUIContent(IoUnityGitInfo.FooterText, IoUnityGitInfo.FooterTooltip),
+                style, GUILayout.ExpandWidth(true));
+            GUI.Label(rect, new GUIContent(IoUnityGitInfo.FooterText, IoUnityGitInfo.FooterTooltip), style);
+            EditorGUIUtility.AddCursorRect(rect, MouseCursor.Link);
+            if (Event.current.type == EventType.MouseDown && rect.Contains(Event.current.mousePosition))
+            {
+                IoUnityGitInfo.OpenHome();
+                Event.current.Use();
+            }
         }
 
         /// <summary>顶部状态：git 版本、仓库位置、当前分支。</summary>
@@ -210,12 +234,16 @@ namespace IoUnityGit.Editor
                 MessageType.Info);
             initBranch = EditorGUILayout.TextField("初始分支名", initBranch);
             createGitignore = EditorGUILayout.ToggleLeft("生成 Unity 版 .gitignore（已存在则不覆盖）", createGitignore);
+            createGitattributes = EditorGUILayout.ToggleLeft("生成 .gitattributes（统一 LF 换行，已存在则不覆盖）", createGitattributes);
+            createEditorconfig = EditorGUILayout.ToggleLeft("生成 .editorconfig（编码与缩进，已存在则不覆盖）", createEditorconfig);
 
             if (GUILayout.Button("初始化仓库", GUILayout.Height(28)))
             {
                 string branch = initBranch;
                 bool ignore = createGitignore;
-                RunAsync("正在初始化仓库…", () => GitSetup.InitRepository(branch, ignore), result =>
+                bool attributes = createGitattributes;
+                bool editorconfig = createEditorconfig;
+                RunAsync("正在初始化仓库…", () => GitSetup.InitRepository(branch, ignore, attributes, editorconfig), result =>
                 {
                     Reload();
                     if (result.Success)
@@ -361,6 +389,37 @@ namespace IoUnityGit.Editor
                 }
             }
         }
+
+        /// <summary>仓库配置文件：.gitattributes / .editorconfig，只提供创建按钮，不提供编辑。</summary>
+        private void DrawRepoFiles()
+        {
+            EditorGUILayout.Space(10);
+            EditorGUILayout.LabelField("仓库配置文件", EditorStyles.boldLabel);
+            DrawRepoFileRow(".gitattributes", "统一 LF 换行，二进制资源不转换", GitSetup.GitattributesTemplate);
+            DrawRepoFileRow(".editorconfig", "编码与缩进约定", GitSetup.EditorconfigTemplate);
+        }
+
+        /// <summary>绘制一行：文件名与说明 + 创建按钮（文件已存在时按钮禁用）。</summary>
+        /// <param name="fileName">文件名</param>
+        /// <param name="description">一句话说明</param>
+        /// <param name="template">创建时写入的模板内容</param>
+        private void DrawRepoFileRow(string fileName, string description, string template)
+        {
+            bool exists = File.Exists(GitSetup.RepoFilePath(fileName));
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                EditorGUILayout.LabelField($"{fileName}  {description}", EditorStyles.miniLabel);
+                using (new EditorGUI.DisabledScope(exists))
+                {
+                    if (GUILayout.Button(exists ? "已存在" : "创建", GUILayout.Width(70)))
+                    {
+                        RunAsync($"正在创建 {fileName}…", () => GitSetup.CreateRepoFile(fileName, template),
+                            _ => CLIWrapper.Status());
+                    }
+                }
+            }
+        }
+
         /// <summary>底部：执行中提示或上一次操作的结果。</summary>
         private void DrawResult()
         {

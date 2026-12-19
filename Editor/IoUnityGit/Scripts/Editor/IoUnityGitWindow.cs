@@ -170,6 +170,7 @@ namespace IoUnityGit.Editor
             // 否则提交区域无法固定在窗口最下方
             labelFromUXML.style.flexGrow = 1;
             root.Add(labelFromUXML);
+            root.Add(CreateFooter());
 
             //  Getting windows in the flow
             connectGitView = root.Q<VisualElement>("ConnectGit");
@@ -180,6 +181,30 @@ namespace IoUnityGit.Editor
             playModeView = root.Q<VisualElement>("PlayModeGit");
 
             RefreshView();
+        }
+
+        /// <summary>创建窗口右下角的页脚：版本号与版权信息，点击打开项目主页。</summary>
+        /// <returns>页脚元素</returns>
+        private static Label CreateFooter()
+        {
+            var footer = new Label(IoUnityGitInfo.FooterText)
+            {
+                name = "Footer",
+                tooltip = IoUnityGitInfo.FooterTooltip
+            };
+            footer.style.flexGrow = 0;
+            footer.style.flexShrink = 0;
+            footer.style.alignSelf = Align.FlexEnd;
+            footer.style.unityTextAlign = TextAnchor.MiddleRight;
+            footer.style.fontSize = 10;
+            footer.style.color = new Color(0.55f, 0.55f, 0.55f, 1f);
+            footer.style.marginRight = 10;
+            footer.style.marginBottom = 4;
+            footer.style.marginTop = 0;
+            footer.style.paddingTop = 0;
+            footer.style.paddingBottom = 0;
+            footer.RegisterCallback<ClickEvent>(_ => IoUnityGitInfo.OpenHome());
+            return footer;
         }
 
         private void RefreshView()

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -69,6 +70,10 @@ namespace IoUnityGit.Wrapper
             "*.svd\n" +
             "*.pdb\n" +
             "*.mdb\n" +
+            // Unity 会给 Assets 里的 .pdb/.mdb 生成 .meta，源文件已忽略，其 .meta 也要忽略，否则会留下孤儿 .meta
+            "*.pidb.meta\n" +
+            "*.pdb.meta\n" +
+            "*.mdb.meta\n" +
             "*.opendb\n" +
             "*.VC.db\n" +
             "\n" +
@@ -80,7 +85,72 @@ namespace IoUnityGit.Wrapper
             "\n" +
             "# 其它\n" +
             "sysinfo.txt\n" +
-            "crashlytics-build.properties\n";
+            "crashlytics-build.properties\n" +
+            "\n" +
+            "# 自定义：仅忽略项目根目录下的 txt / log / json（前导 / 表示只匹配根目录）\n" +
+            // 仅根目录下以 OUT 开头的文件夹（含 OUT 本身）；Windows 上 git 默认不区分大小写，
+            // 不加前导 / 的话会误伤 Assets 里的 Outline、Output 等目录
+            "/OUT*/\n" +
+            "/*.txt\n" +
+            "/*.log\n" +
+            "/*.json\n";
+
+        /// <summary>.gitattributes 模板：统一 LF 换行，二进制资源不做换行转换（LF 换行）。</summary>
+        public const string GitattributesTemplate =
+            "# 默认所有文本文件使用 LF 换行符（仓库内与工作区一致）\n" +
+            "* text=auto eol=lf\n" +
+            "\n" +
+            "# Unity YAML 资源：始终按文本处理并使用 LF\n" +
+            "*.unity text eol=lf\n" +
+            "*.prefab text eol=lf\n" +
+            "*.asset text eol=lf\n" +
+            "*.meta text eol=lf\n" +
+            "*.mat text eol=lf\n" +
+            "*.anim text eol=lf\n" +
+            "*.controller text eol=lf\n" +
+            "\n" +
+            "# 二进制文件：不做任何换行转换\n" +
+            "*.png binary\n" +
+            "*.jpg binary\n" +
+            "*.jpeg binary\n" +
+            "*.gif binary\n" +
+            "*.psd binary\n" +
+            "*.tga binary\n" +
+            "*.exr binary\n" +
+            "*.hdr binary\n" +
+            "*.fbx binary\n" +
+            "*.blend binary\n" +
+            "*.wav binary\n" +
+            "*.mp3 binary\n" +
+            "*.ogg binary\n" +
+            "*.mp4 binary\n" +
+            "*.mov binary\n" +
+            "*.otf binary\n" +
+            "*.ttf binary\n" +
+            "*.dll binary\n" +
+            "*.so binary\n" +
+            "*.a binary\n" +
+            "*.aar binary\n" +
+            "*.pdf binary\n" +
+            "*.zip binary\n";
+
+        /// <summary>.editorconfig 模板：UTF-8、LF 换行、C# 4 空格缩进（LF 换行）。</summary>
+        public const string EditorconfigTemplate =
+            "root = true\n" +
+            "\n" +
+            "[*]\n" +
+            "charset = utf-8\n" +
+            "end_of_line = lf\n" +
+            "insert_final_newline = true\n" +
+            "trim_trailing_whitespace = false\n" +
+            "\n" +
+            "[*.cs]\n" +
+            "indent_style = space\n" +
+            "indent_size = 4\n" +
+            "\n" +
+            "[*.{md,json,yml,yaml}]\n" +
+            "indent_style = space\n" +
+            "indent_size = 2\n";
 
         /// <summary>Unity 项目根目录，初始化时在这里创建 .git。</summary>
         private static string ProjectDir => CLIConstants.ProjectDirectory;
@@ -109,8 +179,11 @@ namespace IoUnityGit.Wrapper
         /// </summary>
         /// <param name="branch">初始分支名，空则使用 main</param>
         /// <param name="createGitignore">是否生成 Unity 版 .gitignore（已存在时不会覆盖）</param>
+        /// <param name="createGitattributes">是否生成 .gitattributes（统一 LF 换行，已存在时不会覆盖）</param>
+        /// <param name="createEditorconfig">是否生成 .editorconfig（已存在时不会覆盖）</param>
         /// <returns>操作结果</returns>
-        public static SetupResult InitRepository(string branch, bool createGitignore)
+        public static SetupResult InitRepository(string branch, bool createGitignore,
+            bool createGitattributes = false, bool createEditorconfig = false)
         {
             if (!GitRunner.IsGitAvailable())
             {
@@ -154,10 +227,62 @@ namespace IoUnityGit.Wrapper
                 }
             }
 
+            // 此时 .git 就在项目目录，直接写到 ProjectDir
+            var created = new List<string>();
+            if (createGitattributes && TryCreateFile(ProjectDir, ".gitattributes", GitattributesTemplate))
+                created.Add(".gitattributes");
+            if (createEditorconfig && TryCreateFile(ProjectDir, ".editorconfig", EditorconfigTemplate))
+                created.Add(".editorconfig");
+            if (created.Count > 0) extra += "（已生成 " + string.Join("、", created) + "）";
+
             // 刚创建了 .git，让仓库根目录缓存重新探测
             CLIConstants.ResetCache();
             GitLogger.Log($"已初始化 Git 仓库：{ProjectDir}");
             return SetupResult.Ok($"已初始化仓库，分支：{branch}{extra}");
+        }
+
+        /// <summary>仓库根目录下指定配置文件的完整路径。</summary>
+        /// <param name="fileName">文件名，如 .gitattributes</param>
+        /// <returns>完整路径</returns>
+        public static string RepoFilePath(string fileName)
+        {
+            return Path.Combine(RepoDir, fileName);
+        }
+
+        /// <summary>在仓库根目录创建配置文件（不带 BOM 的 UTF-8，LF 换行）；已存在则不覆盖。</summary>
+        /// <param name="fileName">文件名，如 .gitattributes</param>
+        /// <param name="content">文件内容</param>
+        /// <returns>操作结果</returns>
+        public static SetupResult CreateRepoFile(string fileName, string content)
+        {
+            try
+            {
+                if (File.Exists(RepoFilePath(fileName)))
+                    return SetupResult.Ok($"{fileName} 已存在，未覆盖。");
+
+                TryCreateFile(RepoDir, fileName, content);
+                string note = fileName == ".gitattributes"
+                    ? "\n提示：新增换行规则后，已有文件可能显示为已修改，提交一次即可统一。"
+                    : string.Empty;
+                return SetupResult.Ok($"已创建 {fileName}。{note}");
+            }
+            catch (Exception ex)
+            {
+                return SetupResult.Fail($"创建 {fileName} 失败：{ex.Message}");
+            }
+        }
+
+        /// <summary>在指定目录写入文件，已存在时跳过。</summary>
+        /// <param name="dir">目标目录</param>
+        /// <param name="fileName">文件名</param>
+        /// <param name="content">文件内容</param>
+        /// <returns>true 表示新创建了文件；已存在返回 false</returns>
+        private static bool TryCreateFile(string dir, string fileName, string content)
+        {
+            string path = Path.Combine(dir, fileName);
+            if (File.Exists(path)) return false;
+            File.WriteAllText(path, content, new UTF8Encoding(false));
+            return true;
         }
 
         /// <summary>仓库根目录下的 .gitignore 路径。</summary>

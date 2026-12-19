@@ -1,5 +1,12 @@
 # 更新日志
 
+## 1.1.3
+
+- 新增窗口右下角页脚：版本号与版权信息，点击打开项目主页
+- 新增初始化时可生成 .gitattributes / .editorconfig，设置窗口提供对应创建按钮
+- 优化 .gitignore 模板：忽略 .pdb/.mdb 的 .meta、根目录 OUT*/ 与 txt/log/json
+- 优化未连接等界面的内容垂直居中
+
 ## 1.1.2
 
 - 修复名称带点的文件夹（如 xxx.fbm、xxx.bundle、xxx.xcframework）的 .meta 未被提交的问题
