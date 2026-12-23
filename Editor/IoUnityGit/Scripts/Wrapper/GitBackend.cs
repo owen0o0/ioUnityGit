@@ -166,6 +166,9 @@ namespace IoUnityGit.Wrapper
                 }
             }
 
+            // 对应资源已被忽略的孤儿 .meta（如 Thumbs.db.meta）不交给界面，否则会显示成「只有 meta 变化」
+            RemoveMetasOfIgnoredAssets(staged, notStaged);
+
             status = new CLIStatus
             {
                 CurrentBranch = GetCurrentBranch(),
@@ -178,6 +181,66 @@ namespace IoUnityGit.Wrapper
 
             error = null;
             return true;
+        }
+
+        /// <summary>
+        /// 从状态里去掉「对应资源已被 git 忽略」的 .meta。
+        /// 资源本身也在改动列表里时保留 .meta，交给界面和资源合并显示。
+        /// 已纳入版本管理的路径不会被 check-ignore 判为忽略，因此只改了 .meta 的正常资源仍会显示。
+        /// </summary>
+        /// <param name="staged">暂存区状态，会被原地修改</param>
+        /// <param name="notStaged">工作区状态，会被原地修改</param>
+        private static void RemoveMetasOfIgnoredAssets(Dictionary<string, string> staged,
+            Dictionary<string, string> notStaged)
+        {
+            var bases = new HashSet<string>(StringComparer.Ordinal);
+            CollectMetaBases(staged, bases);
+            CollectMetaBases(notStaged, bases);
+            if (bases.Count == 0) return;
+
+            bases.RemoveWhere(path => staged.ContainsKey(path) || notStaged.ContainsKey(path));
+            if (bases.Count == 0) return;
+
+            // check-ignore：有路径被忽略时退出码为 0，全部都没被忽略时退出码为 1
+            string stdin = string.Join("\0", bases) + "\0";
+            GitResult result = GitRunner.Run(Root, new[] { "check-ignore", "-z", "--stdin" }, stdin, 15000);
+            if (result.ExitCode != 0 || string.IsNullOrEmpty(result.StdOut)) return;
+
+            var ignored = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string path in result.StdOut.Split('\0'))
+            {
+                if (!string.IsNullOrEmpty(path)) ignored.Add(path);
+            }
+
+            RemoveIgnoredMetas(staged, ignored);
+            RemoveIgnoredMetas(notStaged, ignored);
+        }
+
+        /// <summary>收集状态里所有 .meta 对应的资源路径（去掉末尾的 .meta）。</summary>
+        /// <param name="files">状态字典</param>
+        /// <param name="bases">收集结果</param>
+        private static void CollectMetaBases(Dictionary<string, string> files, HashSet<string> bases)
+        {
+            foreach (string path in files.Keys)
+            {
+                if (path.EndsWith(".meta", StringComparison.OrdinalIgnoreCase) && path.Length > 5)
+                    bases.Add(path.Substring(0, path.Length - 5));
+            }
+        }
+
+        /// <summary>删除对应资源已被忽略的 .meta 条目。</summary>
+        /// <param name="files">状态字典，会被原地修改</param>
+        /// <param name="ignoredBases">已被 git 忽略的资源路径</param>
+        private static void RemoveIgnoredMetas(Dictionary<string, string> files, HashSet<string> ignoredBases)
+        {
+            var remove = new List<string>();
+            foreach (string path in files.Keys)
+            {
+                if (!path.EndsWith(".meta", StringComparison.OrdinalIgnoreCase) || path.Length <= 5) continue;
+                if (ignoredBases.Contains(path.Substring(0, path.Length - 5))) remove.Add(path);
+            }
+
+            foreach (string path in remove) files.Remove(path);
         }
 
         /// <summary>解析 <c>status --porcelain=v1 -z</c> 的输出。</summary>

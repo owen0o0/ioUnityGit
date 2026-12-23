@@ -101,6 +101,19 @@ namespace IoUnityGit.Wrapper
             "*.aab\n" +
             "*.unitypackage\n" +
             "*.app\n" +
+            // 这些文件被忽略后，Unity 仍会生成 .meta，.meta 也要一起忽略
+            "*.apk.meta\n" +
+            "*.aab.meta\n" +
+            "*.unitypackage.meta\n" +
+            "*.app.meta\n" +
+            "\n" +
+            "# 操作系统生成的文件\n" +
+            "Thumbs.db\n" +
+            "Desktop.ini\n" +
+            ".DS_Store\n" +
+            "Thumbs.db.meta\n" +
+            "Desktop.ini.meta\n" +
+            ".DS_Store.meta\n" +
             "\n" +
             "# 其它\n" +
             "sysinfo.txt\n" +
