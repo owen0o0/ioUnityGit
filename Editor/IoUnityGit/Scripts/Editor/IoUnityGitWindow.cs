@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -80,6 +81,8 @@ namespace IoUnityGit.Editor
         // 统计正在进行中；期间又来了新的刷新请求时，等本次结束后再统计一次，避免显示过期的数字
         private bool syncStateRefreshing;
         private bool syncStateRefreshPending;
+        // 后台结果交回主线程；用 update 泵送，避免 Unity 失焦时 delayCall 不执行
+        private readonly ConcurrentQueue<Action> mainThreadQueue = new ConcurrentQueue<Action>();
         private Button allButton;
         private Button noneButton;
         private Button refreshButton;
@@ -168,6 +171,8 @@ namespace IoUnityGit.Editor
             // Is triggered in Plugin Initializer after HandleConnectMessage. To change the windows view form Connected/ConnectToGit/PauseGit/TryAgain
             GitEvents.RefreshView += RefreshView;
             IoUnityGitUpdater.Changed += OnUpdateStateChanged;
+            EditorApplication.update -= PumpMainThreadQueue;
+            EditorApplication.update += PumpMainThreadQueue;
         }
 
         private void OnDisable()
@@ -177,6 +182,9 @@ namespace IoUnityGit.Editor
             GitEvents.OnCommandOutputReceived -= OnCommandOutputReceived;
             GitEvents.RefreshView -= RefreshView;
             IoUnityGitUpdater.Changed -= OnUpdateStateChanged;
+            EditorApplication.update -= PumpMainThreadQueue;
+            syncStateRefreshing = false;
+            syncStateRefreshPending = false;
         }
 
         /// <summary>更新检查结果变化时，刷新页脚上的新版本提示。</summary>
@@ -1366,7 +1374,8 @@ namespace IoUnityGit.Editor
         {
             GitLogger.LogError(output);
 
-            EditorApplication.delayCall += () =>
+            // 命令结果可能从后台线程发来，交回主线程更新界面
+            mainThreadQueue.Enqueue(() =>
             {
                 // Skip if UI elements are not initialized yet (window not in Connected view)
                 if (processingTextLabel == null) return;
@@ -1458,6 +1467,8 @@ namespace IoUnityGit.Editor
                     processingTextLabel.text = "推送完成";
                     SettingStateToNormal();
                     StopSpinnerAnimation();
+                    // 推送完成后文件列表通常不变，必须强制重算待推送数量，不能沿用旧缓存
+                    GitBackend.InvalidateSyncCache();
                     RefreshSyncState();
                     EditorCoroutineUtility.StartCoroutineOwnerless(DelayedExecution(textScreenTime));
                 }
@@ -1489,7 +1500,7 @@ namespace IoUnityGit.Editor
                         .Trim();
                     processingTextLabel.text = trimmedOutput;
                 }
-            };
+            });
         }
 
         private void SettingStateToNormal()
@@ -1657,7 +1668,6 @@ namespace IoUnityGit.Editor
                 revertButton.SetEnabled(false);
                 pushButton.clickable.clicked += OnPushClicked;
                 pullButton.clickable.clicked += OnPullClicked;
-                RefreshSyncState();
 
                 var settingsButton = root.Q<Button>("Settings");
                 settingsButton.clickable.clicked -= IoUnityGitSettingsWindow.ShowWindow;
@@ -1682,7 +1692,9 @@ namespace IoUnityGit.Editor
             }
 
             connectedOpenFolderButton.style.display = DisplayStyle.None;
+            // 先按上次结果显示，再重算待推送数量；状态刷新后也不能沿用旧数字
             ApplySyncState();
+            RefreshSyncState();
             spinnerImg.style.display = DisplayStyle.None;
             processingTextLabel.text = commandIncomplete ? cacheProcessingLabel : "";
             refreshButtonIcon.style.unityBackgroundImageTintColor =
@@ -1865,15 +1877,9 @@ namespace IoUnityGit.Editor
         /// <summary>在后台统计待推送 / 待拉取的提交数，完成后回到主线程刷新按钮与提示。</summary>
         private void RefreshSyncState()
         {
-            if (syncStateRefreshing)
-            {
-                // 正在统计的结果可能已经过期（例如刚推送完），标记一下，结束后再来一次
-                syncStateRefreshPending = true;
-                return;
-            }
-
             int cachedAhead;
             int cachedBehind;
+            // 状态刷新已经算出数量时直接显示，不要被尚未结束的后台统计挡住
             if (GitBackend.TryGetCachedSyncCounts(out cachedAhead, out cachedBehind))
             {
                 unpushedCount = cachedAhead;
@@ -1882,7 +1888,15 @@ namespace IoUnityGit.Editor
                 return;
             }
 
+            if (syncStateRefreshing)
+            {
+                // 正在统计的结果可能已经过期（例如刚推送完），标记一下，结束后再来一次
+                syncStateRefreshPending = true;
+                return;
+            }
+
             syncStateRefreshing = true;
+            int epoch = GitBackend.SyncCacheEpoch;
 
             System.Threading.Tasks.Task.Run(() =>
             {
@@ -1898,21 +1912,49 @@ namespace IoUnityGit.Editor
                     behind = 0;
                 }
 
-                // 后台线程不能碰 Unity API，交回主线程更新界面
-                EditorApplication.delayCall += () =>
-                {
-                    syncStateRefreshing = false;
-                    unpushedCount = ahead;
-                    behindCount = behind;
-                    ApplySyncState();
-
-                    if (syncStateRefreshPending)
-                    {
-                        syncStateRefreshPending = false;
-                        RefreshSyncState();
-                    }
-                };
+                EnqueueSyncStateApply(ahead, behind, epoch);
             });
+        }
+
+        /// <summary>把后台统计结果排进主线程队列，等下一次编辑器更新时再改界面。</summary>
+        /// <param name="ahead">本地领先的提交数</param>
+        /// <param name="behind">本地落后的提交数</param>
+        /// <param name="epoch">开始统计时的缓存世代号</param>
+        private void EnqueueSyncStateApply(int ahead, int behind, int epoch)
+        {
+            mainThreadQueue.Enqueue(() =>
+            {
+                if (this == null) return;
+
+                syncStateRefreshing = false;
+
+                // 统计期间缓存已被作废（例如刚推送完），丢掉这次过期结果
+                if (epoch != GitBackend.SyncCacheEpoch)
+                {
+                    RefreshSyncState();
+                    return;
+                }
+
+                unpushedCount = ahead;
+                behindCount = behind;
+                ApplySyncState();
+
+                if (syncStateRefreshPending)
+                {
+                    syncStateRefreshPending = false;
+                    RefreshSyncState();
+                }
+            });
+        }
+
+        /// <summary>在主线程消化后台回调；编辑器失焦时也会执行。</summary>
+        private void PumpMainThreadQueue()
+        {
+            Action action;
+            while (mainThreadQueue.TryDequeue(out action))
+            {
+                action();
+            }
         }
 
         /// <summary>根据是否有远程、待推送与待拉取的提交数，更新提交按钮文案、推送 / 拉取按钮与提示行。</summary>

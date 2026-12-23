@@ -35,7 +35,7 @@ Or add this to `dependencies` in `Packages/manifest.json`:
 "cn.iowen.iounitygit": "https://github.com/owen0o0/ioUnityGit.git"
 ```
 
-Git must be installed. Append a tag such as `#1.4.0` to pin a version.
+Git must be installed. Append a tag such as `#1.4.1` to pin a version.
 
 ## Usage
 

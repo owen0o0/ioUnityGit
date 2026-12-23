@@ -36,6 +36,10 @@ namespace IoUnityGit.Wrapper
         // 上一次状态的内容指纹，用于自动刷新时跳过无变化的更新
         private static string lastStatusSignature;
 
+        // 上一次通知界面的领先/落后提交数；文件没变但推送状态变了时，仍要刷新按钮
+        private static int lastAhead = int.MinValue;
+        private static int lastBehind = int.MinValue;
+
         // 后台状态刷新合并：进行中又来了新请求时，结束后再跑一轮，避免堆积大量线程
         private static int backgroundStatusRunning;
         private static int backgroundStatusQueued;
@@ -120,7 +124,17 @@ namespace IoUnityGit.Wrapper
                     if (GitBackend.TryReadStatus(out status, out error))
                     {
                         string signature = GitBackend.Signature(status);
-                        if (onlyIfChanged && signature == lastStatusSignature)
+                        int ahead;
+                        int behind;
+                        bool haveCounts = GitBackend.TryGetCachedSyncCounts(out ahead, out behind);
+                        bool syncChanged = haveCounts && (ahead != lastAhead || behind != lastBehind);
+                        if (haveCounts)
+                        {
+                            lastAhead = ahead;
+                            lastBehind = behind;
+                        }
+
+                        if (onlyIfChanged && signature == lastStatusSignature && !syncChanged)
                         {
                             // 文件没变也要继续走后面的 fetch，否则长时间不改文件时远程检查会停住
                             notifyUi = false;

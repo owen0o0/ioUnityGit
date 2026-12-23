@@ -31,6 +31,8 @@ namespace IoUnityGit.Wrapper
         private static bool cachedSyncValid;
         private static int cachedAhead;
         private static int cachedBehind;
+        // 每次作废缓存都加一，用来丢掉推送前已经开始、推送后才写回的旧计数
+        private static int syncCacheEpoch;
 
         private static string Root => CLIConstants.WorkingDirectory;
 
@@ -41,6 +43,20 @@ namespace IoUnityGit.Wrapper
             {
                 cachedHasRemote = -1;
                 cachedSyncValid = false;
+                syncCacheEpoch++;
+            }
+        }
+
+        /// <summary>读取当前同步计数缓存的世代号，供稍后写回时判断是否已经过期。</summary>
+        /// <returns>当前世代号</returns>
+        public static int SyncCacheEpoch
+        {
+            get
+            {
+                lock (repoCacheLock)
+                {
+                    return syncCacheEpoch;
+                }
             }
         }
 
@@ -111,6 +127,7 @@ namespace IoUnityGit.Wrapper
             }
 
             ahead = 0;
+            int epoch = SyncCacheEpoch;
 
             // 一次算出领先/落后，避免再分别查 HEAD、上游和两次 rev-list
             GitResult counts = GitRunner.Run(Root,
@@ -124,13 +141,13 @@ namespace IoUnityGit.Wrapper
                     int.TryParse(parts[1], out ahead);
                 }
 
-                StoreSyncCounts(ahead, behind);
+                StoreSyncCounts(ahead, behind, epoch);
                 return;
             }
 
             // 没有上游或还没有任何提交：整个分支都还没推送过；未出生分支时计数为 0
             ahead = CountCommits("HEAD");
-            StoreSyncCounts(ahead, 0);
+            StoreSyncCounts(ahead, 0, epoch);
         }
 
         /// <summary>若状态刷新已经算出同步计数，直接取缓存，避免界面再跑一遍 git。</summary>
@@ -166,8 +183,19 @@ namespace IoUnityGit.Wrapper
         /// <param name="behind">本地落后的提交数</param>
         private static void StoreSyncCounts(int ahead, int behind)
         {
+            StoreSyncCounts(ahead, behind, SyncCacheEpoch);
+        }
+
+        /// <summary>按指定世代号写入同步计数；期间缓存已被作废时丢弃这次结果。</summary>
+        /// <param name="ahead">本地领先的提交数</param>
+        /// <param name="behind">本地落后的提交数</param>
+        /// <param name="epoch">开始计算时的缓存世代号</param>
+        private static void StoreSyncCounts(int ahead, int behind, int epoch)
+        {
             lock (repoCacheLock)
             {
+                if (epoch != syncCacheEpoch) return;
+
                 cachedAhead = ahead;
                 cachedBehind = behind;
                 cachedSyncValid = true;
@@ -180,6 +208,7 @@ namespace IoUnityGit.Wrapper
             lock (repoCacheLock)
             {
                 cachedSyncValid = false;
+                syncCacheEpoch++;
             }
         }
 
@@ -224,6 +253,7 @@ namespace IoUnityGit.Wrapper
             status = null;
 
             // --no-optional-locks：状态刷新不去抢 index.lock，避免与用户的提交/Unity 的其它 git 操作互相阻塞
+            int epoch = SyncCacheEpoch;
             GitResult result = GitRunner.Run(Root, new[]
             {
                 // -b：同一条命令带上分支和上游，省掉后面单独查分支、查上游的两次 git 进程
@@ -287,9 +317,9 @@ namespace IoUnityGit.Wrapper
             // 有上游时，-b 头里已经带了领先/落后数量，界面刷新同步状态时可以直接用
             if (hasUpstream && behindKnown)
             {
-                StoreSyncCounts(ahead, behind);
+                StoreSyncCounts(ahead, behind, epoch);
             }
-            else
+            else if (epoch == SyncCacheEpoch)
             {
                 InvalidateSyncCache();
             }
@@ -771,6 +801,8 @@ namespace IoUnityGit.Wrapper
                 : new[] { "push", "-u", remote, "HEAD" };
 
             GitResult result = GitRunner.Run(Root, args, null, 300000);
+            // 推送结束后再作废一次，避免推送期间读到的旧计数继续留在缓存里
+            InvalidateSyncCache();
             return result.Success ? null : $"推送失败：{result.ErrorText}";
         }
 
@@ -787,6 +819,7 @@ namespace IoUnityGit.Wrapper
             string before = GetHeadCommit();
             string error = PullRebase();
             headChanged = before != GetHeadCommit();
+            InvalidateSyncCache();
             return error;
         }
 
