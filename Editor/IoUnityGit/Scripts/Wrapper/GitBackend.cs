@@ -25,7 +25,24 @@ namespace IoUnityGit.Wrapper
         private static DateTime lastFetchUtc = DateTime.MinValue;
         private static int fetching;
 
+        // 远程是否存在、以及最近一次状态里的领先/落后提交数。状态刷新后界面不必再单独跑 git
+        private static readonly object repoCacheLock = new object();
+        private static int cachedHasRemote = -1;
+        private static bool cachedSyncValid;
+        private static int cachedAhead;
+        private static int cachedBehind;
+
         private static string Root => CLIConstants.WorkingDirectory;
+
+        /// <summary>远程配置或仓库状态可能已变化时，丢掉远程与同步计数缓存。</summary>
+        public static void InvalidateRepoCache()
+        {
+            lock (repoCacheLock)
+            {
+                cachedHasRemote = -1;
+                cachedSyncValid = false;
+            }
+        }
 
         #region 仓库检测
 
@@ -48,8 +65,19 @@ namespace IoUnityGit.Wrapper
         /// <summary>仓库是否配置了至少一个远程。</summary>
         public static bool HasRemote()
         {
+            lock (repoCacheLock)
+            {
+                if (cachedHasRemote >= 0) return cachedHasRemote == 1;
+            }
+
             GitResult result = GitRunner.Run(Root, new[] { "remote" }, null, 15000);
-            return result.Success && !string.IsNullOrWhiteSpace(result.StdOut);
+            bool hasRemote = result.Success && !string.IsNullOrWhiteSpace(result.StdOut);
+            lock (repoCacheLock)
+            {
+                cachedHasRemote = hasRemote ? 1 : 0;
+            }
+
+            return hasRemote;
         }
 
         /// <summary>当前分支是否已设置上游分支。</summary>
@@ -72,20 +100,86 @@ namespace IoUnityGit.Wrapper
             behind = 0;
             if (!HasRemote()) return;
 
+            lock (repoCacheLock)
+            {
+                if (cachedSyncValid)
+                {
+                    ahead = cachedAhead;
+                    behind = cachedBehind;
+                    return;
+                }
+            }
+
             ahead = 0;
 
-            // 还没有任何提交（未出生分支）时 HEAD 不存在
-            if (!GitRunner.Run(Root, new[] { "rev-parse", "--verify", "-q", "HEAD" }, null, 15000).Success) return;
+            // 一次算出领先/落后，避免再分别查 HEAD、上游和两次 rev-list
+            GitResult counts = GitRunner.Run(Root,
+                new[] { "rev-list", "--left-right", "--count", "@{u}...HEAD" }, null, 15000);
+            if (counts.Success)
+            {
+                string[] parts = counts.StdOut.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length >= 2)
+                {
+                    int.TryParse(parts[0], out behind);
+                    int.TryParse(parts[1], out ahead);
+                }
 
-            if (HasUpstream())
-            {
-                ahead = CountCommits("@{u}..HEAD");
-                behind = CountCommits("HEAD..@{u}");
+                StoreSyncCounts(ahead, behind);
+                return;
             }
-            else
+
+            // 没有上游或还没有任何提交：整个分支都还没推送过；未出生分支时计数为 0
+            ahead = CountCommits("HEAD");
+            StoreSyncCounts(ahead, 0);
+        }
+
+        /// <summary>若状态刷新已经算出同步计数，直接取缓存，避免界面再跑一遍 git。</summary>
+        /// <param name="ahead">本地领先的提交数；-1 表示没有配置远程</param>
+        /// <param name="behind">本地落后的提交数</param>
+        /// <returns>缓存有效时返回 true</returns>
+        public static bool TryGetCachedSyncCounts(out int ahead, out int behind)
+        {
+            lock (repoCacheLock)
             {
-                // 没有上游：整个分支都还没推送过
-                ahead = CountCommits("HEAD");
+                if (cachedHasRemote == 0)
+                {
+                    ahead = -1;
+                    behind = 0;
+                    return true;
+                }
+
+                if (cachedSyncValid && cachedHasRemote == 1)
+                {
+                    ahead = cachedAhead;
+                    behind = cachedBehind;
+                    return true;
+                }
+            }
+
+            ahead = 0;
+            behind = 0;
+            return false;
+        }
+
+        /// <summary>记下最近一次算出的领先/落后提交数。</summary>
+        /// <param name="ahead">本地领先的提交数</param>
+        /// <param name="behind">本地落后的提交数</param>
+        private static void StoreSyncCounts(int ahead, int behind)
+        {
+            lock (repoCacheLock)
+            {
+                cachedAhead = ahead;
+                cachedBehind = behind;
+                cachedSyncValid = true;
+            }
+        }
+
+        /// <summary>提交、推送、拉取等会改仓库的操作之后，同步计数缓存作废。</summary>
+        public static void InvalidateSyncCache()
+        {
+            lock (repoCacheLock)
+            {
+                cachedSyncValid = false;
             }
         }
 
@@ -132,7 +226,8 @@ namespace IoUnityGit.Wrapper
             // --no-optional-locks：状态刷新不去抢 index.lock，避免与用户的提交/Unity 的其它 git 操作互相阻塞
             GitResult result = GitRunner.Run(Root, new[]
             {
-                "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"
+                // -b：同一条命令带上分支和上游，省掉后面单独查分支、查上游的两次 git 进程
+                "--no-optional-locks", "status", "--porcelain=v1", "-b", "-z", "--untracked-files=all", "--no-renames"
             }, null, 60000);
 
             if (!result.Success)
@@ -143,6 +238,12 @@ namespace IoUnityGit.Wrapper
 
             var staged = new Dictionary<string, string>();
             var notStaged = new Dictionary<string, string>();
+            string branch;
+            bool hasUpstream;
+            int ahead;
+            int behind;
+            bool behindKnown;
+            ParseBranchHeader(result.StdOut, out branch, out hasUpstream, out ahead, out behind, out behindKnown);
 
             foreach (var kv in ParseStatusEntries(result.StdOut))
             {
@@ -171,13 +272,27 @@ namespace IoUnityGit.Wrapper
 
             status = new CLIStatus
             {
-                CurrentBranch = GetCurrentBranch(),
+                CurrentBranch = branch,
                 Staged = staged,
                 NotStaged = notStaged,
                 // 没有文件锁功能，但必须给非 null 值，DataManager 才会触发状态刷新事件
                 LockedFiles = new Dictionary<string, string>(),
-                OutdatedFiles = GetOutdatedFiles()
+                // 本地没有落后远程时，过期文件列表一定为空，不必再跑一遍 diff
+                OutdatedFiles = GetOutdatedFiles(hasUpstream, behind, behindKnown)
             };
+
+            // 先确认有没有远程，界面随后取同步计数时就不必再跑 git
+            HasRemote();
+
+            // 有上游时，-b 头里已经带了领先/落后数量，界面刷新同步状态时可以直接用
+            if (hasUpstream && behindKnown)
+            {
+                StoreSyncCounts(ahead, behind);
+            }
+            else
+            {
+                InvalidateSyncCache();
+            }
 
             error = null;
             return true;
@@ -251,8 +366,9 @@ namespace IoUnityGit.Wrapper
             var entries = new Dictionary<string, Tuple<char, char>>();
             foreach (string entry in output.Split('\0'))
             {
-                // 格式："XY 路径"，至少 4 个字符
+                // 格式："XY 路径"，至少 4 个字符；"## " 开头的是 -b 带上的分支行
                 if (entry.Length < 4) continue;
+                if (entry[0] == '#') continue;
                 if (entry[0] == '!' && entry[1] == '!') continue;
 
                 entries[entry.Substring(3)] = Tuple.Create(entry[0], entry[1]);
@@ -276,20 +392,111 @@ namespace IoUnityGit.Wrapper
             }
         }
 
-        private static string GetCurrentBranch()
+        /// <summary>从 <c>status -b</c> 的首行解析当前分支、上游，以及领先/落后提交数。</summary>
+        /// <param name="output">status 的原始输出</param>
+        /// <param name="branch">当前分支名；分离 HEAD 时为 HEAD</param>
+        /// <param name="hasUpstream">已设置上游分支时为 true</param>
+        /// <param name="ahead">本地领先上游的提交数</param>
+        /// <param name="behind">本地落后上游的提交数</param>
+        /// <param name="behindKnown">成功从头信息读出落后数量时为 true</param>
+        private static void ParseBranchHeader(string output, out string branch, out bool hasUpstream,
+            out int ahead, out int behind, out bool behindKnown)
         {
-            GitResult result = GitRunner.Run(Root, new[] { "symbolic-ref", "--short", "-q", "HEAD" }, null, 15000);
-            return result.Success ? result.StdOut.Trim() : "HEAD";
+            branch = "HEAD";
+            hasUpstream = false;
+            ahead = 0;
+            behind = 0;
+            behindKnown = false;
+            if (string.IsNullOrEmpty(output)) return;
+
+            int end = output.IndexOf('\0');
+            string header = end >= 0 ? output.Substring(0, end) : output;
+            if (!header.StartsWith("## ", StringComparison.Ordinal)) return;
+
+            string rest = header.Substring(3);
+            const string noCommits = "No commits yet on ";
+            if (rest.StartsWith(noCommits, StringComparison.Ordinal))
+            {
+                rest = rest.Substring(noCommits.Length);
+            }
+
+            ParseTrackingCounts(rest, out ahead, out behind, out behindKnown);
+
+            int dots = rest.IndexOf("...", StringComparison.Ordinal);
+            if (dots >= 0)
+            {
+                branch = rest.Substring(0, dots);
+                hasUpstream = true;
+                return;
+            }
+
+            int space = rest.IndexOf(' ');
+            branch = space >= 0 ? rest.Substring(0, space) : rest;
+            if (string.IsNullOrEmpty(branch)) branch = "HEAD";
+        }
+
+        /// <summary>从分支头里的 <c>[ahead N, behind M]</c> 读出领先/落后数量。</summary>
+        /// <param name="rest">去掉 <c>## </c> 后的分支头</param>
+        /// <param name="ahead">本地领先的提交数</param>
+        /// <param name="behind">本地落后的提交数</param>
+        /// <param name="known">读出数量或确认双方都是 0 时为 true</param>
+        private static void ParseTrackingCounts(string rest, out int ahead, out int behind, out bool known)
+        {
+            ahead = 0;
+            behind = 0;
+            known = false;
+            if (string.IsNullOrEmpty(rest) || rest.IndexOf("...", StringComparison.Ordinal) < 0) return;
+
+            int open = rest.IndexOf('[');
+            int close = rest.LastIndexOf(']');
+            if (open < 0 || close <= open)
+            {
+                // 有上游但没有方括号：领先和落后都是 0
+                known = true;
+                return;
+            }
+
+            string info = rest.Substring(open + 1, close - open - 1);
+            known = true;
+            if (info.IndexOf("gone", StringComparison.Ordinal) >= 0) return;
+
+            ahead = ReadCountAfter(info, "ahead ");
+            behind = ReadCountAfter(info, "behind ");
+        }
+
+        /// <summary>读取标签后面的整数，没有该标签时返回 0。</summary>
+        /// <param name="text">待解析文本</param>
+        /// <param name="label">数量前的标签，如 <c>ahead </c></param>
+        /// <returns>解析出的数量</returns>
+        private static int ReadCountAfter(string text, string label)
+        {
+            int index = text.IndexOf(label, StringComparison.Ordinal);
+            if (index < 0) return 0;
+
+            index += label.Length;
+            int value = 0;
+            while (index < text.Length && text[index] >= '0' && text[index] <= '9')
+            {
+                value = value * 10 + (text[index] - '0');
+                index++;
+            }
+
+            return value;
         }
 
         /// <summary>
         /// 取「远程已有、本地尚未合并」的文件列表（对比的是上次 fetch 的结果，不联网）。
-        /// 没有上游分支时返回空列表。
+        /// 没有上游分支，或已经确认没有落后提交时，返回空列表。
         /// </summary>
-        private static List<string> GetOutdatedFiles()
+        /// <param name="hasUpstream">当前分支是否已设置上游</param>
+        /// <param name="behind">本地落后上游的提交数</param>
+        /// <param name="behindKnown">落后数量是否已经从头信息读出</param>
+        /// <returns>过期文件路径列表</returns>
+        private static List<string> GetOutdatedFiles(bool hasUpstream, int behind, bool behindKnown)
         {
             var files = new List<string>();
-            if (!HasUpstream()) return files;
+            if (!hasUpstream) return files;
+            if (behindKnown && behind <= 0) return files;
 
             GitResult result = GitRunner.Run(Root,
                 new[] { "diff", "--name-only", "-z", "--no-renames", "HEAD...@{u}" }, null, 30000);
@@ -329,7 +536,7 @@ namespace IoUnityGit.Wrapper
             // 无论成败都先记下时间，网络不通时不会反复重试
             lastFetchUtc = DateTime.UtcNow;
 
-            var thread = new Thread(() =>
+            ThreadPool.QueueUserWorkItem(_ =>
             {
                 try
                 {
@@ -349,16 +556,34 @@ namespace IoUnityGit.Wrapper
                 {
                     Interlocked.Exchange(ref fetching, 0);
                 }
-            }) { IsBackground = true };
-            thread.Start();
+            });
         }
 
         /// <summary>读取 git 配置里的提交者信息。</summary>
         /// <returns>当前用户；未配置姓名/邮箱时对应字段为空串</returns>
         public static CLIUser GetCurrentUser()
         {
-            string name = ReadConfig("user.name");
-            string email = ReadConfig("user.email");
+            string name = string.Empty;
+            string email = string.Empty;
+
+            // 一次读出姓名和邮箱，避免连着启动两次 git config
+            GitResult result = GitRunner.Run(Root,
+                new[] { "config", "--get-regexp", "^user\\.(name|email)$" }, null, 15000);
+            if (result.Success)
+            {
+                foreach (string line in result.StdOut.Split(new[] { '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    if (line.StartsWith("user.name ", StringComparison.Ordinal))
+                        name = line.Substring("user.name ".Length).Trim();
+                    else if (line.StartsWith("user.email ", StringComparison.Ordinal))
+                        email = line.Substring("user.email ".Length).Trim();
+                }
+            }
+            else
+            {
+                name = ReadConfig("user.name");
+                email = ReadConfig("user.email");
+            }
 
             return new CLIUser
             {
@@ -391,6 +616,7 @@ namespace IoUnityGit.Wrapper
         public static string Sync(string message, string[] files, Action<string> progress, out bool headChanged)
         {
             headChanged = false;
+            InvalidateSyncCache();
 
             progress("正在提交…");
             string error = files == null || files.Length == 0 ? CommitAll(message) : CommitFiles(message, files);
@@ -422,6 +648,8 @@ namespace IoUnityGit.Wrapper
         /// <returns>null 表示成功（包含「没有可提交内容」），否则为错误说明</returns>
         public static string CommitFiles(string message, string[] files)
         {
+            InvalidateSyncCache();
+
             // 先取消全部暂存，保证只提交用户勾选的文件（未出生分支上 reset 可能失败，可以忽略）
             GitRunner.Run(Root, new[] { "reset", "-q" }, null, 60000);
 
@@ -436,6 +664,7 @@ namespace IoUnityGit.Wrapper
         /// <returns>null 表示成功，否则为错误说明</returns>
         public static string CommitAll(string message)
         {
+            InvalidateSyncCache();
             GitResult add = GitRunner.Run(Root, new[] { "add", "-A" }, null, 300000);
             if (!add.Success) return $"暂存文件失败：{add.ErrorText}";
 
@@ -533,6 +762,7 @@ namespace IoUnityGit.Wrapper
         /// <returns>null 表示成功，否则为错误说明</returns>
         public static string Push()
         {
+            InvalidateSyncCache();
             string remote = GetPushRemote();
             if (remote == null) return null;
 
@@ -550,6 +780,7 @@ namespace IoUnityGit.Wrapper
         public static string Pull(out bool headChanged)
         {
             headChanged = false;
+            InvalidateSyncCache();
             if (!HasRemote()) return "仓库没有配置远程。";
             if (!HasUpstream()) return "当前分支没有设置上游分支，无法拉取。";
 
@@ -578,6 +809,7 @@ namespace IoUnityGit.Wrapper
         public static string RevertFiles(string[] files)
         {
             if (files == null || files.Length == 0) return "没有选中要还原的文件。";
+            InvalidateSyncCache();
 
             GitResult statusResult = GitRunner.Run(Root, new[]
             {

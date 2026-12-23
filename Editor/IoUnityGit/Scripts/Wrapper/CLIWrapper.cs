@@ -36,6 +36,11 @@ namespace IoUnityGit.Wrapper
         // 上一次状态的内容指纹，用于自动刷新时跳过无变化的更新
         private static string lastStatusSignature;
 
+        // 后台状态刷新合并：进行中又来了新请求时，结束后再跑一轮，避免堆积大量线程
+        private static int backgroundStatusRunning;
+        private static int backgroundStatusQueued;
+        private static int backgroundStatusFull;
+
         // 正在执行的「会修改仓库」的命令数量
         private static int busyCount;
 
@@ -69,12 +74,42 @@ namespace IoUnityGit.Wrapper
 
         private static void RunStatusOnBackgroundThread(bool onlyIfChanged)
         {
-            var statusThread = new Thread(() => RunStatus(onlyIfChanged)) { IsBackground = true };
-            statusThread.Start();
+            if (!onlyIfChanged) Interlocked.Exchange(ref backgroundStatusFull, 1);
+            Interlocked.Exchange(ref backgroundStatusQueued, 1);
+
+            // 已有一轮在跑：只做标记，等它结束后再合并执行
+            if (Interlocked.CompareExchange(ref backgroundStatusRunning, 1, 0) != 0) return;
+
+            ThreadPool.QueueUserWorkItem(_ => DrainBackgroundStatus());
+        }
+
+        /// <summary>把排队中的后台状态刷新合并执行完。</summary>
+        private static void DrainBackgroundStatus()
+        {
+            try
+            {
+                while (Interlocked.Exchange(ref backgroundStatusQueued, 0) == 1)
+                {
+                    bool full = Interlocked.Exchange(ref backgroundStatusFull, 0) == 1;
+                    RunStatus(!full);
+                }
+            }
+            finally
+            {
+                Interlocked.Exchange(ref backgroundStatusRunning, 0);
+
+                // 结束瞬间又来了新请求时补跑一轮，避免漏刷新
+                if (Volatile.Read(ref backgroundStatusQueued) == 1)
+                {
+                    RunStatusOnBackgroundThread(Volatile.Read(ref backgroundStatusFull) == 0);
+                }
+            }
         }
 
         private static void RunStatus(bool onlyIfChanged)
         {
+            bool notifyUi = true;
+
             // 串行化状态读取，防止多个刷新同时跑、旧结果覆盖新结果
             lock (statusLock)
             {
@@ -85,25 +120,36 @@ namespace IoUnityGit.Wrapper
                     if (GitBackend.TryReadStatus(out status, out error))
                     {
                         string signature = GitBackend.Signature(status);
-                        if (onlyIfChanged && signature == lastStatusSignature) return;
-
-                        lastStatusSignature = signature;
-                        DataManager.UpdateData(status);
+                        if (onlyIfChanged && signature == lastStatusSignature)
+                        {
+                            // 文件没变也要继续走后面的 fetch，否则长时间不改文件时远程检查会停住
+                            notifyUi = false;
+                        }
+                        else
+                        {
+                            lastStatusSignature = signature;
+                            DataManager.UpdateData(status);
+                        }
                     }
                     else
                     {
                         lastStatusSignature = null;
-                        Debug.LogError($"[Git] 读取状态失败：{error}");
+                        GitBackend.InvalidateSyncCache();
+                        LogErrorOnMainThread($"[Git] 读取状态失败：{error}");
                     }
                 }
                 catch (Exception ex)
                 {
                     lastStatusSignature = null;
-                    Debug.LogError($"[Git] 读取状态出错：{ex.Message}");
+                    GitBackend.InvalidateSyncCache();
+                    LogErrorOnMainThread($"[Git] 读取状态出错：{ex.Message}");
                 }
 
-                GitEvents.RaiseCommandOutputReceived($"{Command.Status} Command Completed");
-                QueueRefresh(Command.Status);
+                if (notifyUi)
+                {
+                    GitEvents.RaiseCommandOutputReceived($"{Command.Status} Command Completed");
+                    QueueRefresh(Command.Status);
+                }
             }
 
             // 顺带在后台 fetch，发现远程新提交后再静默刷新一次
@@ -311,7 +357,7 @@ namespace IoUnityGit.Wrapper
         /// <param name="error">错误说明</param>
         private static void ReportError(string error)
         {
-            Debug.LogError($"[Git] {error}");
+            LogErrorOnMainThread($"[Git] {error}");
 
             string escaped = error.Replace("\\", "\\\\").Replace("\"", "\\\"")
                 .Replace("\r", " ").Replace("\n", " ");
@@ -322,6 +368,13 @@ namespace IoUnityGit.Wrapper
         private static void RefreshAssetsLater()
         {
             EditorApplication.delayCall += AssetDatabase.Refresh;
+        }
+
+        /// <summary>后台线程不能直接调 Unity API，把错误日志交回主线程输出。</summary>
+        /// <param name="message">要写入控制台的错误文本</param>
+        private static void LogErrorOnMainThread(string message)
+        {
+            EditorApplication.delayCall += () => Debug.LogError(message);
         }
 
         #endregion

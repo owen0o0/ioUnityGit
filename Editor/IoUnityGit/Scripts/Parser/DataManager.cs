@@ -62,7 +62,6 @@ namespace IoUnityGit.Parser
                     if (_status.LockedFiles != null)
                     {
                         _lockFiles = new Dictionary<string, string>(_status.LockedFiles);
-                        GitEvents.RaiseStatusUpdated();
                     }
                     else
                     {
@@ -73,13 +72,14 @@ namespace IoUnityGit.Parser
                     if (_status.OutdatedFiles != null)
                     {
                         outdatedFiles = new HashSet<string>(_status.OutdatedFiles);
-                        GitEvents.RaiseStatusUpdated();
                     }
                     else
                     {
                         outdatedFiles.Clear();
                     }
 
+                    // 锁列表和过期文件一次更新完再通知，避免界面和 Project 图标连着重算两遍
+                    GitEvents.RaiseStatusUpdated();
                     break;
 
                 case List<Dictionary<string, string>> lockList:

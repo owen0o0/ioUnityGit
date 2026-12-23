@@ -17,7 +17,7 @@ A lightweight Git panel inside the Unity Editor. It calls the system `git` direc
 - Pull: when someone else updates the remote, the panel shows how many new commits are waiting and offers a **Pull** button. It checks in the background every 5 minutes, and the refresh button checks immediately.
 - Revert: untracked files are deleted, newly added files are removed from the index, and tracked files are restored to `HEAD`.
 - Settings window (**Window ▸ ioUnityGit Settings**): one-click `git init` (can create a Unity `.gitignore`), author info, remote URL, HTTPS token, and connection test.
-- Status icons in the Project window: added, modified, outdated, conflict.
+- Status icons in the Project window: added, modified, outdated, conflict. Folders that contain changes show the same hint.
 - Status refreshes automatically, with debounce, when the window comes to the foreground or assets change.
 - Checks for plugin updates automatically. Projects installed from a git URL can update from the settings window.
 
@@ -35,7 +35,7 @@ Or add this to `dependencies` in `Packages/manifest.json`:
 "cn.iowen.iounitygit": "https://github.com/owen0o0/ioUnityGit.git"
 ```
 
-Git must be installed. Append a tag such as `#1.3.0` to pin a version.
+Git must be installed. Append a tag such as `#1.4.0` to pin a version.
 
 ## Usage
 

@@ -224,6 +224,7 @@ namespace IoUnityGit.Wrapper
 
             branch = string.IsNullOrWhiteSpace(branch) ? "main" : branch.Trim();
 
+            GitBackend.InvalidateRepoCache();
             GitResult check = GitRunner.Run(ProjectDir, new[] { "check-ref-format", "--branch", branch }, null, 15000);
             if (!check.Success)
             {
@@ -453,6 +454,7 @@ namespace IoUnityGit.Wrapper
         public static SetupResult SetOriginUrl(string url)
         {
             url = (url ?? string.Empty).Trim();
+            GitBackend.InvalidateRepoCache();
             bool exists = !string.IsNullOrEmpty(GetOriginUrl());
 
             GitResult result;

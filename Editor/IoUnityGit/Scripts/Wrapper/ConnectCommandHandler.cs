@@ -77,6 +77,7 @@ namespace IoUnityGit.Wrapper
             // 允许用户在 git init 或安装 git 之后点击「重试」立即生效
             GitRunner.ResetDetection();
             CLIConstants.ResetCache();
+            GitBackend.InvalidateRepoCache();
 
             if (!GitRunner.IsGitAvailable())
             {

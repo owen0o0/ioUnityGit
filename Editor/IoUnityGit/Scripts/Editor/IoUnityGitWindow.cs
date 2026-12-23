@@ -108,6 +108,28 @@ namespace IoUnityGit.Editor
         // Global paths
         private string projectPath; // Absolute path to the Unity project root
         private const string assetsFolderName = "Assets";
+
+        /// <summary>文件树图标缓存，路径 → 贴图。</summary>
+        private readonly Dictionary<string, Texture2D> fileIconCache =
+            new Dictionary<string, Texture2D>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>已连接界面的按钮是否已经绑定，避免每次刷新重复叠加回调。</summary>
+        private bool connectedUiBound;
+
+        /// <summary>文件树的 makeItem / bindItem 是否已经设置。</summary>
+        private bool treeViewBound;
+
+        /// <summary>上一次建树时的状态指纹；没变化时跳过重建，避免重复刷新把树拆掉再装一遍。</summary>
+        private string lastTreeSignature;
+
+        /// <summary>上一次统计出的改动数量文案，跳过建树时直接复用。</summary>
+        private string lastChangesLabelText;
+
+        /// <summary>上一次是否只显示「仅 meta 改动」说明。</summary>
+        private bool lastOnlyMetaVisible;
+
+        /// <summary>上一次是否显示空树提示。</summary>
+        private bool lastEmptyTreeVisible;
         private const string helpUrl = "https://git-scm.com/doc";
 
         private const string noProjectErrorDescription =
@@ -136,6 +158,7 @@ namespace IoUnityGit.Editor
 
         private void OnEnable()
         {
+            CLIWrapper.isWindowActive = true;
             UpdateTitle();
 
             GitEvents.RefreshTreeWindow +=
@@ -149,6 +172,7 @@ namespace IoUnityGit.Editor
 
         private void OnDisable()
         {
+            CLIWrapper.isWindowActive = false;
             GitEvents.RefreshTreeWindow -= OnEditorUpdate;
             GitEvents.OnCommandOutputReceived -= OnCommandOutputReceived;
             GitEvents.RefreshView -= RefreshView;
@@ -194,8 +218,14 @@ namespace IoUnityGit.Editor
 
             if (!CLIWrapper.isWindowActive) return;
 
-            rootVisualElement.Clear();
-            CreateGUI();
+            // 状态刷新只更新现有界面，不再销毁整棵 UI 再重建
+            if (root == null)
+            {
+                CreateGUI();
+                return;
+            }
+
+            RefreshView();
         }
 
         [MenuItem("Window/ioUnityGit")]
@@ -213,6 +243,8 @@ namespace IoUnityGit.Editor
         public void CreateGUI()
         {
             root = rootVisualElement;
+            // Unity 可能在状态刷新之后再次调用 CreateGUI，先清空避免界面叠两层
+            root.Clear();
 
             VisualElement labelFromUXML = m_VisualTreeAsset.Instantiate();
             // TemplateContainer 默认不会撑满窗口高度，需要显式 flex-grow，
@@ -228,6 +260,10 @@ namespace IoUnityGit.Editor
             connectedView = root.Q<VisualElement>("Connected");
             reconnectView = root.Q<VisualElement>("PauseGit");
             playModeView = root.Q<VisualElement>("PlayModeGit");
+
+            connectedUiBound = false;
+            treeViewBound = false;
+            lastTreeSignature = null;
 
             RefreshView();
         }
@@ -349,6 +385,13 @@ namespace IoUnityGit.Editor
             treeView.itemsSource = flatTreeItems;
             treeView.fixedItemHeight = 22;
 
+            if (treeViewBound)
+            {
+                treeView.Rebuild();
+                return;
+            }
+
+            treeViewBound = true;
             treeView.makeItem = () =>
             {
                 var container = new VisualElement { style = { flexDirection = FlexDirection.Row } };
@@ -561,76 +604,62 @@ namespace IoUnityGit.Editor
             }
         }
 
+        /// <summary>给树节点分配 Id，供列表显示使用。</summary>
+        /// <param name="data">当前节点</param>
+        /// <param name="items">收集根节点的列表</param>
+        /// <param name="idCounter">下一个可用 Id</param>
         private void PopulateTreeItems(ProjectData data, List<ProjectData> items, ref int idCounter)
         {
             foreach (var child in data.Children)
             {
                 child.Parent = data; // Set the parent reference for the child
-                PopulateTreeItems(child, new List<ProjectData>(), ref idCounter);
+                PopulateTreeItems(child, items, ref idCounter);
             }
 
             data.Id = idCounter++; // Assign the id to the data
-            items.Add(data);
+            if (data.Parent == null)
+            {
+                items.Add(data);
+            }
         }
 
+        /// <summary>按资源路径取列表图标，结果会缓存，避免每次重建树都重新加载资源。</summary>
+        /// <param name="relativePath">相对 Unity 项目的资源路径</param>
+        /// <returns>图标贴图；找不到时返回 null</returns>
         private Texture2D GetFileIcon(string relativePath)
         {
-            // Normalize the path separators to forward slashes
             relativePath = relativePath.Replace('\\', '/');
 
-            // Ensure the path is relative and starts with "Assets/"
-            if (!relativePath.StartsWith(assetsFolderName + "/", StringComparison.OrdinalIgnoreCase))
+            // Packages 下的资源不能再拼到 Assets 前面
+            if (!relativePath.StartsWith(assetsFolderName + "/", StringComparison.OrdinalIgnoreCase)
+                && !relativePath.Equals(assetsFolderName, StringComparison.OrdinalIgnoreCase)
+                && !relativePath.StartsWith("Packages/", StringComparison.OrdinalIgnoreCase)
+                && !relativePath.Equals("Packages", StringComparison.OrdinalIgnoreCase))
             {
                 relativePath = assetsFolderName + "/" + relativePath.TrimStart('/');
             }
 
-            // Convert the relative path to an absolute path for the file system
-            string absolutePath = Path.Combine(projectPath, relativePath.Replace('/', Path.DirectorySeparatorChar));
-
-            // Check if the asset exists on disk
-            bool assetExists = File.Exists(absolutePath) || Directory.Exists(absolutePath);
-
-            // Load the asset at the given relative path
-            UnityEngine.Object asset = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(relativePath);
-
-            if (asset != null && assetExists)
+            if (fileIconCache.TryGetValue(relativePath, out var cachedIcon) && cachedIcon != null)
             {
-                // Get the icon for the loaded asset
-                Texture2D icon = AssetPreview.GetMiniThumbnail(asset);
-                return icon;
+                return cachedIcon;
             }
-            else
+
+            Texture cached = AssetDatabase.GetCachedIcon(relativePath);
+            Texture2D icon = cached as Texture2D;
+            if (icon == null)
             {
-                // Asset doesn't exist on disk or can't be loaded
-                // Get the file extension
                 string extension = Path.GetExtension(relativePath).ToLowerInvariant();
-
-                // Map file extensions to Unity icon names
                 string iconName = GetIconNameForExtension(extension);
-
-                // Get the icon
                 GUIContent iconContent = EditorGUIUtility.IconContent(iconName);
-                if (iconContent != null && iconContent.image != null)
-                {
-                    return iconContent.image as Texture2D;
-                }
-                else
-                {
-                    // Fallback to default icons
-                    if (Directory.Exists(absolutePath))
-                    {
-                        // It's a folder
-                        GUIContent folderIcon = EditorGUIUtility.IconContent("Folder Icon");
-                        return folderIcon?.image as Texture2D;
-                    }
-                    else
-                    {
-                        // Use generic warning icon
-                        GUIContent defaultIcon = EditorGUIUtility.IconContent("console.warnicon");
-                        return defaultIcon?.image as Texture2D;
-                    }
-                }
+                icon = iconContent?.image as Texture2D;
             }
+
+            if (icon != null)
+            {
+                fileIconCache[relativePath] = icon;
+            }
+
+            return icon;
         }
 
         private string GetIconNameForExtension(string extension)
@@ -711,6 +740,9 @@ namespace IoUnityGit.Editor
                 CommitPath = rootRelativePath
             };
 
+            // 每个文件夹用字典查找子目录，避免文件一多就变成逐个扫描
+            var folderIndex = new Dictionary<ProjectData, Dictionary<string, ProjectData>>();
+
             // Function to find or create a node in the project data tree based on the given path
             Func<string, ProjectData, ProjectData> findOrCreatePath = null;
             findOrCreatePath = (path, currentNode) =>
@@ -722,9 +754,17 @@ namespace IoUnityGit.Editor
                 string currentPart = parts[0];
                 string remainingPath = parts.Length > 1 ? parts[1] : "";
 
-                // Adjusted to include empty directories
-                var childNode = currentNode.Children.FirstOrDefault(c => c.Name == currentPart && c.IsDirectory);
-                if (childNode == null)
+                if (!folderIndex.TryGetValue(currentNode, out var childrenByName))
+                {
+                    childrenByName = new Dictionary<string, ProjectData>(StringComparer.OrdinalIgnoreCase);
+                    folderIndex[currentNode] = childrenByName;
+                    foreach (var child in currentNode.Children)
+                    {
+                        if (child.IsDirectory) childrenByName[child.Name] = child;
+                    }
+                }
+
+                if (!childrenByName.TryGetValue(currentPart, out var childNode))
                 {
                     string fullPath = currentNode.Path != null
                         ? Path.Combine(currentNode.Path, currentPart)
@@ -741,6 +781,7 @@ namespace IoUnityGit.Editor
                         CommitPath = commitPath // Set the CommitPath for the directory
                     };
                     currentNode.Children.Add(childNode);
+                    childrenByName[currentPart] = childNode;
                 }
 
                 return findOrCreatePath(remainingPath, childNode);
@@ -793,7 +834,7 @@ namespace IoUnityGit.Editor
                                 rootNode);
 
                             // Avoid adding duplicate folders
-                            if (!directoryNode.Children.Any(c =>
+                            if (!directoryNode.Children.Exists(c =>
                                     c.Name.Equals(Path.GetFileName(baseFullPath), StringComparison.OrdinalIgnoreCase) &&
                                     c.IsDirectory))
                             {
@@ -813,6 +854,11 @@ namespace IoUnityGit.Editor
                                 };
 
                                 directoryNode.Children.Add(newItem);
+                                if (folderIndex.TryGetValue(directoryNode, out var siblingFolders))
+                                {
+                                    siblingFolders[folderName] = newItem;
+                                }
+
                                 processedPaths.Add(baseFullPath);
                             }
                         }
@@ -1259,6 +1305,20 @@ namespace IoUnityGit.Editor
                 }
             }
 
+            // 已删除且名称带点的文件夹，靠祖先目录集合判断，避免每个 meta 都去猜扩展名
+            var dirPrefixes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var key in merged.Keys)
+            {
+                string p = key.Replace('\\', '/');
+                int idx = p.LastIndexOf('/');
+                while (idx > 0)
+                {
+                    p = p.Substring(0, idx);
+                    if (!dirPrefixes.Add(p)) break;
+                    idx = p.LastIndexOf('/');
+                }
+            }
+
             foreach (var entry in merged)
             {
                 string filePath = entry.Key; // e.g., "Assets/SomeFile.cs"
@@ -1281,7 +1341,7 @@ namespace IoUnityGit.Editor
                     string baseFilePath = fullPath.Substring(0, fullPath.Length - 5); // remove ".meta"
 
                     // 文件夹的 .meta 不计入文件数
-                    if (IsDirectoryMeta(baseFilePath, filePath.Substring(0, filePath.Length - 5), null))
+                    if (IsDirectoryMeta(baseFilePath, filePath.Substring(0, filePath.Length - 5), dirPrefixes))
                         continue;
 
                     // It's a file's .meta => count it if we haven't processed the base file
@@ -1377,8 +1437,7 @@ namespace IoUnityGit.Editor
                     // 状态刷新后顺带更新「待推送」数量：设置里新增远程地址、外部工具提交后都会走到这里
                     RefreshSyncState();
 
-                    //CheckConflictedFiles();                    
-                    RefreshView();
+                    // 文件树由 QueueRefresh → OnEditorUpdate 刷新，这里不再重复建树
                     EditorCoroutineUtility.StartCoroutineOwnerless(DelayedExecution(textScreenTime));
                 }
 
@@ -1563,176 +1622,202 @@ namespace IoUnityGit.Editor
             // 提交摘要 / 描述输入框（样式见 uxml，占位提示由代码添加）
             commitSummaryField = root.Q<TextField>("CommitSummaryField");
             commitDescriptionField = root.Q<TextField>("CommitDescriptionField");
-            AttachPlaceholder(commitSummaryField, "摘要（必填）");
-            AttachPlaceholder(commitDescriptionField, "描述（可选）");
-
             connectedOpenFolderButton = root.Q<Button>("ConnectedOpenFolder");
-            connectedOpenFolderButton.clickable.clicked -= GitChecker.OpenRepositoryFolder;
-            connectedOpenFolderButton.style.display = DisplayStyle.None;
-            connectedOpenFolderButton.clickable.clicked += GitChecker.OpenRepositoryFolder;
-
             commitButton = root.Q<Button>("CommitButton");
-            commitButton.SetEnabled(false); // Disable the commit button initially
             revertButton = root.Q<Button>("Revert");
-            revertButton.SetEnabled(false);
             pushButton = root.Q<Button>("PushButton");
             syncHintLabel = root.Q<Label>("SyncHint");
-            pushButton.clickable.clicked += OnPushClicked;
             pullButton = root.Q<Button>("PullButton");
-            pullButton.clickable.clicked += OnPullClicked;
-            ApplySyncState();
-            RefreshSyncState();
             spinnerImg = root.Q<Button>("Spinner");
-            spinnerImg.style.display = DisplayStyle.None;
             processingTextLabel = root.Q<Label>("ProcessingTextLabel");
-            processingTextLabel.text = commandIncomplete ? cacheProcessingLabel : "";
-
             refreshButton = root.Q<Button>("Refresh");
             refreshButtonIcon = root.Q<VisualElement>("RefreshImg");
+            loadingImg = root.Q<VisualElement>("LoadingImg");
+            refreshImg = root.Q<VisualElement>("RefreshImg");
+            disconnectButton = root.Q<Button>("Disconnect");
+            helpConnectedWinButton = root.Q<Button>("ConnectedHelp");
+            changesLabel = root.Q<Label>("ChangeCountLabel");
+            allButton = root.Q<Button>("AllButton");
+            noneButton = root.Q<Button>("NoneButton");
+            emptyTreeDescriptionLabel = root.Q<Label>("EmptyTreeDescription");
+            treeView = root.Q<ListView>("TreeView");
+            onlyMetafilesDescriptionLabel = root.Q<Label>("OnlyMetafilesDescription");
+            noticeLable = root.Q<Label>("Notice");
+            conflictLable = root.Q<Label>("ConflictNotice");
+            editWarningLabel = root.Q<Label>("EditWarningLabel");
+
+            if (!connectedUiBound)
+            {
+                connectedUiBound = true;
+                AttachPlaceholder(commitSummaryField, "摘要（必填）");
+                AttachPlaceholder(commitDescriptionField, "描述（可选）");
+                connectedOpenFolderButton.clickable.clicked -= GitChecker.OpenRepositoryFolder;
+                connectedOpenFolderButton.clickable.clicked += GitChecker.OpenRepositoryFolder;
+                commitButton.SetEnabled(false);
+                revertButton.SetEnabled(false);
+                pushButton.clickable.clicked += OnPushClicked;
+                pullButton.clickable.clicked += OnPullClicked;
+                RefreshSyncState();
+
+                var settingsButton = root.Q<Button>("Settings");
+                settingsButton.clickable.clicked -= IoUnityGitSettingsWindow.ShowWindow;
+                settingsButton.clickable.clicked += IoUnityGitSettingsWindow.ShowWindow;
+
+                commitSummaryField.RegisterValueChangedCallback(evt =>
+                {
+                    commitButton.SetEnabled(!string.IsNullOrWhiteSpace(evt.newValue) && IsAnyFileSelected());
+                });
+
+                commitButton.clickable.clicked += OnCommitClicked;
+                revertButton.clickable.clicked += OnRevertClicked;
+                allButton.clickable.clicked += OnSelectAllClicked;
+                noneButton.clickable.clicked += OnSelectNoneClicked;
+
+                refreshButton.clickable.clicked -= Refresh;
+                disconnectButton.clickable.clicked -= Disconnect;
+                helpConnectedWinButton.clickable.clicked -= Help;
+                refreshButton.clickable.clicked += Refresh;
+                disconnectButton.clickable.clicked += Disconnect;
+                helpConnectedWinButton.clickable.clicked += Help;
+            }
+
+            connectedOpenFolderButton.style.display = DisplayStyle.None;
+            ApplySyncState();
+            spinnerImg.style.display = DisplayStyle.None;
+            processingTextLabel.text = commandIncomplete ? cacheProcessingLabel : "";
             refreshButtonIcon.style.unityBackgroundImageTintColor =
                 PluginInitializer.IsProjectOpen
                     ? new Color(1, 1, 1)
-                    : EditorColors.YELLOW; // #ffffff when open, yellow when not 
-
-            loadingImg = root.Q<VisualElement>("LoadingImg");
-            refreshImg = root.Q<VisualElement>("RefreshImg");
-
-            var settingsButton = root.Q<Button>("Settings");
-            settingsButton.clickable.clicked -= IoUnityGitSettingsWindow.ShowWindow;
-            settingsButton.clickable.clicked += IoUnityGitSettingsWindow.ShowWindow;
-
-            disconnectButton = root.Q<Button>("Disconnect");
-            helpConnectedWinButton = root.Q<Button>("ConnectedHelp");
-
-            changesLabel = root.Q<Label>("ChangeCountLabel");
-
-            allButton = root.Q<Button>("AllButton");
-            noneButton = root.Q<Button>("NoneButton");
-
-            emptyTreeDescriptionLabel = root.Q<Label>("EmptyTreeDescription");
-            treeView = root.Q<ListView>("TreeView");
-
-            onlyMetafilesDescriptionLabel = root.Q<Label>("OnlyMetafilesDescription");
+                    : EditorColors.YELLOW;
             onlyMetafilesDescriptionLabel.style.display = DisplayStyle.None;
 
-            (int totalMetaFiles, int totalNonMetaFiles) = CalculateTotalChanges();
-            int totalChanges = totalMetaFiles + totalNonMetaFiles;
+            CLIStatus currentStatus = DataManager.GetStatus();
+            string treeSignature = currentStatus != null ? GitBackend.Signature(currentStatus) : null;
+            bool rebuildTree = treeSignature != lastTreeSignature || lastChangesLabelText == null;
 
-            if (totalChanges == 0)
+            if (rebuildTree)
             {
-                changesLabel.text = " 没有改动的文件";
-            }
-            else if (totalNonMetaFiles == 1 && hasMetaFile)
-            {
-                changesLabel.text = "1 个改动文件（不含 meta 文件）";
-            }
-            else if (totalMetaFiles > 0 && totalNonMetaFiles == 0) // Condition where there are only metafiles
-            {
-                changesLabel.text = totalMetaFiles + " 个 meta 文件有改动";
-                onlyMetafilesDescriptionLabel.style.display = DisplayStyle.Flex;
-            }
-            else if (hasMetaFile)
-            {
-                changesLabel.text = $"{totalNonMetaFiles} 个改动文件（不含 meta 文件）";
-            }
-            else
-            {
-                changesLabel.text = $"{totalChanges} 个改动文件";
+                (int totalMetaFiles, int totalNonMetaFiles) = CalculateTotalChanges();
+                int totalChanges = totalMetaFiles + totalNonMetaFiles;
+
+                if (totalChanges == 0)
+                {
+                    lastChangesLabelText = " 没有改动的文件";
+                }
+                else if (totalNonMetaFiles == 1 && hasMetaFile)
+                {
+                    lastChangesLabelText = "1 个改动文件（不含 meta 文件）";
+                }
+                else if (totalMetaFiles > 0 && totalNonMetaFiles == 0) // Condition where there are only metafiles
+                {
+                    lastChangesLabelText = totalMetaFiles + " 个 meta 文件有改动";
+                }
+                else if (hasMetaFile)
+                {
+                    lastChangesLabelText = $"{totalNonMetaFiles} 个改动文件（不含 meta 文件）";
+                }
+                else
+                {
+                    lastChangesLabelText = $"{totalChanges} 个改动文件";
+                }
+
+                lastOnlyMetaVisible = totalMetaFiles > 0 && totalNonMetaFiles == 0;
+                lastEmptyTreeVisible = totalChanges == 0;
+                lastTreeSignature = treeSignature;
             }
 
-            emptyTreeDescriptionLabel.style.display = totalChanges == 0 ? DisplayStyle.Flex : DisplayStyle.None;
-            treeView.style.display = totalChanges == 0 ? DisplayStyle.None : DisplayStyle.Flex;
+            changesLabel.text = lastChangesLabelText;
+            onlyMetafilesDescriptionLabel.style.display =
+                lastOnlyMetaVisible ? DisplayStyle.Flex : DisplayStyle.None;
+            emptyTreeDescriptionLabel.style.display = lastEmptyTreeVisible ? DisplayStyle.Flex : DisplayStyle.None;
+            treeView.style.display = lastEmptyTreeVisible ? DisplayStyle.None : DisplayStyle.Flex;
 
-            noticeLable = root.Q<Label>("Notice");
             noticeLable.style.display = PluginInitializer.IsProjectOpen ? DisplayStyle.None : DisplayStyle.Flex;
-
-            conflictLable = root.Q<Label>("ConflictNotice");
             conflictLable.style.display = DisplayStyle.None;
-
-            editWarningLabel = root.Q<Label>("EditWarningLabel");
             // 用 display 切换而不是透明度：隐藏时不占高度，提示紧贴提交表单上方
             editWarningLabel.style.display = DisplayStyle.None;
-
-            // 摘要变化时更新提交按钮状态（描述可以为空，不参与判断）
-            commitSummaryField.RegisterValueChangedCallback(evt =>
-            {
-                // Enable the commit button only if the commit message isn't empty or whitespace
-                // and at least one file is selected for commit.
-                commitButton.SetEnabled(!string.IsNullOrWhiteSpace(evt.newValue) && IsAnyFileSelected());
-            });
-
-            // When the commit button is clicked, gather selected files and commit them
-            commitButton.clickable.clicked += () =>
-            {
-                if (!PluginInitializer.IsConnected)
-                {
-                    RefreshView();
-                    return;
-                }
-
-                string commitMessage = BuildCommitMessage();
-                List<string> filesToCommit = GetSelectedFiles();
-
-                // 已经拿到完整列表，直接用数量判断，不必再遍历一遍
-                if (!inProcess && filesToCommit.Count > 0)
-                {
-                    inProcess = true;
-                    treeView.SetEnabled(false);
-                    commandIncomplete = true;
-                    GitEvents.inProgress = true;
-                    ChangingUIInProgress(false);
-                    processingTextLabel.text = "正在处理…";
-                    StartSpinnerAnimation();
-                    CLIWrapper.Sync(commitMessage, filesToCommit.ToArray());
-                }
-                else
-                {
-                    GitLogger.LogWarning("No files selected for commit.");
-                }
-            };
-
-            revertButton.clickable.clicked += () =>
-            {
-                if (!PluginInitializer.IsConnected)
-                {
-                    RefreshView();
-                    return;
-                }
-
-                List<string> filesToRevert = GetSelectedFiles();
-
-                if (IsAnyFileSelected())
-                {
-                    inProcess = true;
-                    treeView.SetEnabled(false);
-                    commandIncomplete = true;
-                    GitEvents.inProgress = true;
-                    ChangingUIInProgress(false);
-                    processingTextLabel.text = "正在还原…";
-                    StartSpinnerAnimation();
-                    CLIWrapper.Revert(RefreshOpenedViews, filesToRevert.ToArray());
-                }
-                else
-                {
-                    GitLogger.LogWarning("No files selected for revert.");
-                }
-            };
-
             loadingImg.style.display = DisplayStyle.None;
             refreshImg.style.display = DisplayStyle.Flex;
 
-            allButton.clickable.clicked += () => { SetAllCheckboxes(true); };
-            noneButton.clickable.clicked += () => { SetAllCheckboxes(false); };
+            if (rebuildTree)
+            {
+                CreateTreeUnity(treeView);
+            }
 
-            refreshButton.clickable.clicked -= Refresh;
-            disconnectButton.clickable.clicked -= Disconnect;
-            helpConnectedWinButton.clickable.clicked -= Help;
+            bool anySelected = IsAnyFileSelected();
+            commitButton.SetEnabled(anySelected && IsCommitMessageFieldFilled());
+            revertButton.SetEnabled(anySelected);
+            SetCommitFieldsEnabled(HasFilesListed());
+        }
 
-            refreshButton.clickable.clicked += Refresh;
-            disconnectButton.clickable.clicked += Disconnect;
-            helpConnectedWinButton.clickable.clicked += Help;
+        /// <summary>提交当前勾选的文件并同步。</summary>
+        private void OnCommitClicked()
+        {
+            if (!PluginInitializer.IsConnected)
+            {
+                RefreshView();
+                return;
+            }
 
-            CreateTreeUnity(treeView);
+            string commitMessage = BuildCommitMessage();
+            List<string> filesToCommit = GetSelectedFiles();
+
+            // 已经拿到完整列表，直接用数量判断，不必再遍历一遍
+            if (!inProcess && filesToCommit.Count > 0)
+            {
+                inProcess = true;
+                treeView.SetEnabled(false);
+                commandIncomplete = true;
+                GitEvents.inProgress = true;
+                ChangingUIInProgress(false);
+                processingTextLabel.text = "正在处理…";
+                StartSpinnerAnimation();
+                CLIWrapper.Sync(commitMessage, filesToCommit.ToArray());
+            }
+            else
+            {
+                GitLogger.LogWarning("No files selected for commit.");
+            }
+        }
+
+        /// <summary>还原当前勾选的文件。</summary>
+        private void OnRevertClicked()
+        {
+            if (!PluginInitializer.IsConnected)
+            {
+                RefreshView();
+                return;
+            }
+
+            List<string> filesToRevert = GetSelectedFiles();
+
+            if (IsAnyFileSelected())
+            {
+                inProcess = true;
+                treeView.SetEnabled(false);
+                commandIncomplete = true;
+                GitEvents.inProgress = true;
+                ChangingUIInProgress(false);
+                processingTextLabel.text = "正在还原…";
+                StartSpinnerAnimation();
+                CLIWrapper.Revert(RefreshOpenedViews, filesToRevert.ToArray());
+            }
+            else
+            {
+                GitLogger.LogWarning("No files selected for revert.");
+            }
+        }
+
+        /// <summary>勾选全部改动。</summary>
+        private void OnSelectAllClicked()
+        {
+            SetAllCheckboxes(true);
+        }
+
+        /// <summary>取消勾选全部改动。</summary>
+        private void OnSelectNoneClicked()
+        {
+            SetAllCheckboxes(false);
         }
 
         /// <summary>点击「推送」：把本地尚未推送的提交推送到远程。</summary>
@@ -1784,6 +1869,16 @@ namespace IoUnityGit.Editor
             {
                 // 正在统计的结果可能已经过期（例如刚推送完），标记一下，结束后再来一次
                 syncStateRefreshPending = true;
+                return;
+            }
+
+            int cachedAhead;
+            int cachedBehind;
+            if (GitBackend.TryGetCachedSyncCounts(out cachedAhead, out cachedBehind))
+            {
+                unpushedCount = cachedAhead;
+                behindCount = cachedBehind;
+                ApplySyncState();
                 return;
             }
 

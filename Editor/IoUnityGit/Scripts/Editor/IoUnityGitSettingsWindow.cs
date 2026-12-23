@@ -190,7 +190,6 @@ namespace IoUnityGit.Editor
             EditorGUILayout.Space(6);
 
             DrawStatus();
-            DrawUpdate();
 
             using (new EditorGUI.DisabledScope(runningTask != null))
             {
@@ -208,65 +207,56 @@ namespace IoUnityGit.Editor
             EditorGUILayout.Space(8);
             DrawResult();
             EditorGUILayout.EndScrollView();
-            DrawFooter();
+            DrawUpdate();
         }
 
-        /// <summary>插件更新：显示当前版本、检查结果，以及检查 / 更新按钮。</summary>
+        /// <summary>窗口底部的插件更新条：一行显示版本和按钮，必要时再补一行说明。</summary>
         private static void DrawUpdate()
         {
-            EditorGUILayout.LabelField("插件更新", EditorStyles.boldLabel);
-            string current = string.IsNullOrEmpty(IoUnityGitInfo.Version) ? "未知" : IoUnityGitInfo.Version;
-            EditorGUILayout.LabelField("当前版本", current);
-
-            string latest = IoUnityGitUpdater.IsChecking
-                ? "正在检查…"
-                : string.IsNullOrEmpty(IoUnityGitUpdater.LatestVersion)
-                    ? "尚未检查到"
-                    : IoUnityGitUpdater.LatestVersion;
-            EditorGUILayout.LabelField("最新版本", latest);
-
-            if (!string.IsNullOrEmpty(IoUnityGitUpdater.LastError))
-                EditorGUILayout.HelpBox(IoUnityGitUpdater.LastError, MessageType.Warning);
-            else if (IoUnityGitUpdater.HasUpdate && !IoUnityGitUpdater.CanAutoUpdate)
-                EditorGUILayout.HelpBox("发现新版本。当前是本地安装，请手动更新，避免覆盖本地文件。", MessageType.Info);
-            else if (IoUnityGitUpdater.HasUpdate)
-                EditorGUILayout.HelpBox($"发现新版本 {IoUnityGitUpdater.LatestVersion}。", MessageType.Info);
-
+            EditorGUILayout.Space(4);
             using (new EditorGUILayout.HorizontalScope())
             {
+                EditorGUILayout.LabelField(BuildUpdateSummary(), EditorStyles.miniLabel);
                 using (new EditorGUI.DisabledScope(IoUnityGitUpdater.IsChecking || IoUnityGitUpdater.IsUpdating))
                 {
-                    if (GUILayout.Button("检查更新")) IoUnityGitUpdater.CheckForUpdate(true);
+                    if (GUILayout.Button("检查更新", GUILayout.Width(72))) IoUnityGitUpdater.CheckForUpdate(true);
                 }
 
-                using (new EditorGUI.DisabledScope(!IoUnityGitUpdater.HasUpdate || IoUnityGitUpdater.IsUpdating))
+                if (IoUnityGitUpdater.HasUpdate)
                 {
-                    string label = IoUnityGitUpdater.IsUpdating ? "正在更新…" : "更新到最新版本";
-                    if (GUILayout.Button(label)) IoUnityGitUpdater.UpdateToLatest();
+                    using (new EditorGUI.DisabledScope(IoUnityGitUpdater.IsUpdating))
+                    {
+                        string label = IoUnityGitUpdater.IsUpdating ? "正在更新…" : "更新";
+                        if (GUILayout.Button(label, GUILayout.Width(72))) IoUnityGitUpdater.UpdateToLatest();
+                    }
                 }
             }
 
-            EditorGUILayout.Space(8);
+            // 只有检查失败，或本地安装不能一键更新时，才占用第二行
+            if (!string.IsNullOrEmpty(IoUnityGitUpdater.LastError))
+            {
+                EditorGUILayout.LabelField(IoUnityGitUpdater.LastError, EditorStyles.miniLabel);
+            }
+            else if (IoUnityGitUpdater.HasUpdate && !IoUnityGitUpdater.CanAutoUpdate)
+            {
+                EditorGUILayout.LabelField("当前是本地安装，请手动更新。", EditorStyles.miniLabel);
+            }
+            EditorGUILayout.Space(2);
         }
 
-        /// <summary>窗口右下角：版本号与版权信息，点击打开项目主页。</summary>
-        private static void DrawFooter()
+        /// <summary>生成底部更新条上的一行状态文字。</summary>
+        /// <returns>当前版本与检查结果的简短说明</returns>
+        private static string BuildUpdateSummary()
         {
-            var style = new GUIStyle(EditorStyles.miniLabel)
-            {
-                alignment = TextAnchor.MiddleRight,
-                fontSize = 10,
-                normal = { textColor = new Color(0.55f, 0.55f, 0.55f, 1f) }
-            };
-            Rect rect = GUILayoutUtility.GetRect(new GUIContent(IoUnityGitInfo.FooterText, IoUnityGitInfo.FooterTooltip),
-                style, GUILayout.ExpandWidth(true));
-            GUI.Label(rect, new GUIContent(IoUnityGitInfo.FooterText, IoUnityGitInfo.FooterTooltip), style);
-            EditorGUIUtility.AddCursorRect(rect, MouseCursor.Link);
-            if (Event.current.type == EventType.MouseDown && rect.Contains(Event.current.mousePosition))
-            {
-                IoUnityGitInfo.OpenHome();
-                Event.current.Use();
-            }
+            if (IoUnityGitUpdater.IsUpdating) return "正在更新插件…";
+            if (IoUnityGitUpdater.IsChecking) return "正在检查更新…";
+
+            string current = string.IsNullOrEmpty(IoUnityGitInfo.Version) ? "未知" : IoUnityGitInfo.Version;
+            if (IoUnityGitUpdater.HasUpdate)
+                return $"当前 {current}，有新版本 {IoUnityGitUpdater.LatestVersion}";
+            if (!string.IsNullOrEmpty(IoUnityGitUpdater.LatestVersion))
+                return $"当前 {current}，已是最新";
+            return $"当前 {current}";
         }
 
         /// <summary>顶部状态：git 版本、仓库位置、当前分支。</summary>
