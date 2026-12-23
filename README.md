@@ -13,6 +13,7 @@ Unity 编辑器内的轻量 Git 面板。**直接调用系统 `git`，不依赖�
 - 仓库设置窗口（**Window ▸ ioUnityGit 设置**）：一键 `git init`（可生成 Unity 版 `.gitignore`）、设置提交者信息、远程地址、保存 HTTPS 访问令牌、测试连接
 - Project 窗口中的状态图标（新增 / 修改 / 过期 / 冲突）
 - 窗口回到前台、资源变化后自动（防抖）刷新状态
+- 自动检查插件更新；通过 git URL 安装时可在设置窗口一键更新到最新版本
 
 ## 安装
 在 Unity 中打开 **Window ▸ Package Manager**，点击左上角 **+ ▸ Add package from git URL...**，填入：

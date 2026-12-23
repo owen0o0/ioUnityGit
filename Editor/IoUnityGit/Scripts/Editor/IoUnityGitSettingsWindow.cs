@@ -62,7 +62,7 @@ namespace IoUnityGit.Editor
         public static void ShowWindow()
         {
             var window = GetWindow<IoUnityGitSettingsWindow>(true, "ioUnityGit 设置");
-            window.minSize = new Vector2(480, 720);
+            window.minSize = new Vector2(480, 780);
             window.Show();
         }
 
@@ -190,6 +190,7 @@ namespace IoUnityGit.Editor
             EditorGUILayout.Space(6);
 
             DrawStatus();
+            DrawUpdate();
 
             using (new EditorGUI.DisabledScope(runningTask != null))
             {
@@ -208,6 +209,44 @@ namespace IoUnityGit.Editor
             DrawResult();
             EditorGUILayout.EndScrollView();
             DrawFooter();
+        }
+
+        /// <summary>插件更新：显示当前版本、检查结果，以及检查 / 更新按钮。</summary>
+        private static void DrawUpdate()
+        {
+            EditorGUILayout.LabelField("插件更新", EditorStyles.boldLabel);
+            string current = string.IsNullOrEmpty(IoUnityGitInfo.Version) ? "未知" : IoUnityGitInfo.Version;
+            EditorGUILayout.LabelField("当前版本", current);
+
+            string latest = IoUnityGitUpdater.IsChecking
+                ? "正在检查…"
+                : string.IsNullOrEmpty(IoUnityGitUpdater.LatestVersion)
+                    ? "尚未检查到"
+                    : IoUnityGitUpdater.LatestVersion;
+            EditorGUILayout.LabelField("最新版本", latest);
+
+            if (!string.IsNullOrEmpty(IoUnityGitUpdater.LastError))
+                EditorGUILayout.HelpBox(IoUnityGitUpdater.LastError, MessageType.Warning);
+            else if (IoUnityGitUpdater.HasUpdate && !IoUnityGitUpdater.CanAutoUpdate)
+                EditorGUILayout.HelpBox("发现新版本。当前是本地安装，请手动更新，避免覆盖本地文件。", MessageType.Info);
+            else if (IoUnityGitUpdater.HasUpdate)
+                EditorGUILayout.HelpBox($"发现新版本 {IoUnityGitUpdater.LatestVersion}。", MessageType.Info);
+
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                using (new EditorGUI.DisabledScope(IoUnityGitUpdater.IsChecking || IoUnityGitUpdater.IsUpdating))
+                {
+                    if (GUILayout.Button("检查更新")) IoUnityGitUpdater.CheckForUpdate(true);
+                }
+
+                using (new EditorGUI.DisabledScope(!IoUnityGitUpdater.HasUpdate || IoUnityGitUpdater.IsUpdating))
+                {
+                    string label = IoUnityGitUpdater.IsUpdating ? "正在更新…" : "更新到最新版本";
+                    if (GUILayout.Button(label)) IoUnityGitUpdater.UpdateToLatest();
+                }
+            }
+
+            EditorGUILayout.Space(8);
         }
 
         /// <summary>窗口右下角：版本号与版权信息，点击打开项目主页。</summary>

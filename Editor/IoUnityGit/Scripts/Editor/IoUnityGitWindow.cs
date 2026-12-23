@@ -144,6 +144,7 @@ namespace IoUnityGit.Editor
 
             // Is triggered in Plugin Initializer after HandleConnectMessage. To change the windows view form Connected/ConnectToGit/PauseGit/TryAgain
             GitEvents.RefreshView += RefreshView;
+            IoUnityGitUpdater.Changed += OnUpdateStateChanged;
         }
 
         private void OnDisable()
@@ -151,6 +152,40 @@ namespace IoUnityGit.Editor
             GitEvents.RefreshTreeWindow -= OnEditorUpdate;
             GitEvents.OnCommandOutputReceived -= OnCommandOutputReceived;
             GitEvents.RefreshView -= RefreshView;
+            IoUnityGitUpdater.Changed -= OnUpdateStateChanged;
+        }
+
+        /// <summary>更新检查结果变化时，刷新页脚上的新版本提示。</summary>
+        private void OnUpdateStateChanged()
+        {
+            Label updateLabel = rootVisualElement.Q<Label>("UpdateHint");
+            if (updateLabel != null) ApplyUpdateHint(updateLabel);
+        }
+
+        /// <summary>按当前检查结果设置「有新版本」提示的文字、颜色和是否显示。</summary>
+        /// <param name="updateLabel">页脚里的更新提示标签</param>
+        private static void ApplyUpdateHint(Label updateLabel)
+        {
+            if (IoUnityGitUpdater.IsUpdating)
+            {
+                updateLabel.text = "正在更新…";
+                updateLabel.style.display = DisplayStyle.Flex;
+                return;
+            }
+
+            if (!IoUnityGitUpdater.HasUpdate)
+            {
+                updateLabel.style.display = DisplayStyle.None;
+                return;
+            }
+
+            updateLabel.text = IoUnityGitUpdater.CanAutoUpdate
+                ? $"有新版本 {IoUnityGitUpdater.LatestVersion}，点击更新"
+                : $"有新版本 {IoUnityGitUpdater.LatestVersion}";
+            updateLabel.tooltip = IoUnityGitUpdater.CanAutoUpdate
+                ? "点击更新到最新版本"
+                : "当前是本地安装，请手动更新插件";
+            updateLabel.style.display = DisplayStyle.Flex;
         }
 
         private void OnEditorUpdate()
@@ -197,28 +232,42 @@ namespace IoUnityGit.Editor
             RefreshView();
         }
 
-        /// <summary>创建窗口右下角的页脚：版本号与版权信息，点击打开项目主页。</summary>
+        /// <summary>创建窗口右下角的页脚：新版本提示、版本号与版权信息。</summary>
         /// <returns>页脚元素</returns>
-        private static Label CreateFooter()
+        private static VisualElement CreateFooter()
         {
+            var row = new VisualElement { name = "FooterRow" };
+            row.style.flexGrow = 0;
+            row.style.flexShrink = 0;
+            row.style.flexDirection = FlexDirection.Row;
+            row.style.justifyContent = Justify.FlexEnd;
+            row.style.alignItems = Align.Center;
+            row.style.marginRight = 10;
+            row.style.marginBottom = 4;
+
+            var updateHint = new Label
+            {
+                name = "UpdateHint"
+            };
+            updateHint.style.fontSize = 10;
+            updateHint.style.color = new Color(0.45f, 0.75f, 1f, 1f);
+            updateHint.style.marginRight = 8;
+            updateHint.style.unityFontStyleAndWeight = FontStyle.Bold;
+            updateHint.RegisterCallback<ClickEvent>(_ => IoUnityGitUpdater.UpdateToLatest());
+            ApplyUpdateHint(updateHint);
+            row.Add(updateHint);
+
             var footer = new Label(IoUnityGitInfo.FooterText)
             {
                 name = "Footer",
                 tooltip = IoUnityGitInfo.FooterTooltip
             };
-            footer.style.flexGrow = 0;
-            footer.style.flexShrink = 0;
-            footer.style.alignSelf = Align.FlexEnd;
-            footer.style.unityTextAlign = TextAnchor.MiddleRight;
             footer.style.fontSize = 10;
             footer.style.color = new Color(0.55f, 0.55f, 0.55f, 1f);
-            footer.style.marginRight = 10;
-            footer.style.marginBottom = 4;
-            footer.style.marginTop = 0;
-            footer.style.paddingTop = 0;
-            footer.style.paddingBottom = 0;
+            footer.style.unityTextAlign = TextAnchor.MiddleRight;
             footer.RegisterCallback<ClickEvent>(_ => IoUnityGitInfo.OpenHome());
-            return footer;
+            row.Add(footer);
+            return row;
         }
 
         private void RefreshView()
