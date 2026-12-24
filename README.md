@@ -35,7 +35,7 @@ https://github.com/owen0o0/ioUnityGit.git
 "cn.iowen.iounitygit": "https://github.com/owen0o0/ioUnityGit.git"
 ```
 
-需要本机已安装 git。可在地址末尾加 `#1.4.1` 锁定版本标签。
+需要本机已安装 git。可在地址末尾加 `#1.4.2` 锁定版本标签。
 
 ## 使用
 

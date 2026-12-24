@@ -1084,6 +1084,13 @@ namespace IoUnityGit.Editor
             commitDescriptionField?.SetEnabled(enabled);
         }
 
+        /// <summary>提交成功后清空摘要和描述，避免下次误用上一次的提交信息。</summary>
+        private void ClearCommitMessageFields()
+        {
+            if (commitSummaryField != null) commitSummaryField.value = string.Empty;
+            if (commitDescriptionField != null) commitDescriptionField.value = string.Empty;
+        }
+
         /// <summary>
         /// 给输入框加上灰色占位提示（2021.3 的 TextField 没有 placeholder 功能，这里手动实现）。
         /// </summary>
@@ -1490,6 +1497,8 @@ namespace IoUnityGit.Editor
                     processingTextLabel.text = "同步完成";
                     SettingStateToNormal();
                     StopSpinnerAnimation();
+                    // 提交已经成功，摘要和描述都清掉；失败时保留原文，方便改完再提交
+                    ClearCommitMessageFields();
                     EditorCoroutineUtility.StartCoroutineOwnerless(DelayedExecution(textScreenTime));
                 }
                 else
